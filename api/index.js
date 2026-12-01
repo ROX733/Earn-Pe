@@ -2155,6 +2155,115 @@ app.get("/api/admin/users", checkAdmin, async (req, res) => {
   res.json(users);
 });
 
+
+const adminUserFields = "telegramId username firstName balance verified banned banReason referredBy referCount spinChances pendingScratchCards joinedChannels channelJoinRequests claimedBonus checkinStreak lastCheckinDate withdrawalsToday lastWithdrawDate createdAt updatedAt";
+function adminPage(req) {
+  const page=Math.max(1,Math.min(1000000,Math.floor(Number(req.query.page)||1)));
+  const limit=Math.max(1,Math.min(100,Math.floor(Number(req.query.limit)||25)));
+  return {page,limit,skip:(page-1)*limit};
+}
+async function adminPaged(model,filter,fields,p) {
+  const [items,total]=await Promise.all([model.find(filter).select(fields).sort({createdAt:-1,_id:-1}).skip(p.skip).limit(p.limit).lean(),model.countDocuments(filter)]);
+  return {items,total,page:p.page,limit:p.limit,pages:Math.max(1,Math.ceil(total/p.limit))};
+}
+function adminReadError(res){return res.status(500).json({error:"Unable to load admin records. Please retry."})}
+app.get("/api/admin/directory",checkAdmin,async(req,res)=>{
+  try{
+    const filter={};
+    const q=typeof req.query.q==="string"?req.query.q.trim().replace(/^@/,"").slice(0,80):"";
+    if(q){
+      const pattern=Array.from(q).map(ch=>".*+?^$()[]{}|\\".includes(ch)?"\\"+ch:ch).join("");
+      const rx=new RegExp(pattern,"i");
+      filter.$or=[{telegramId:rx},{username:rx},{firstName:rx}];
+    }
+    const status=req.query.status;
+    if(status==="verified"){filter.verified=true;filter.banned=false}
+    else if(status==="banned")filter.banned=true;
+    else if(status==="pending"){filter.verified=false;filter.banned=false}
+    else if(status==="not_joined")filter.joinedChannels=false;
+    else if(status==="joined")filter.joinedChannels=true;
+    res.json(await adminPaged(User,filter,adminUserFields,adminPage(req)));
+  }catch{adminReadError(res)}
+});
+app.get("/api/admin/directory/:telegramId",checkAdmin,async(req,res)=>{
+  try{
+    const telegramId=String(req.params.telegramId);
+    if(!/^\d{1,24}$/.test(telegramId))return res.status(400).json({error:"Invalid Telegram user ID"});
+    const user=await User.findOne({telegramId}).select(adminUserFields).lean();
+    if(!user)return res.status(404).json({error:"User not found"});
+    const [settings,joins,giftClaims,giftCards,requests,paid,referrals]=await Promise.all([
+      Settings.getSettings(),ChannelJoinLog.find({telegramId}).select("chatId createdAt").sort({createdAt:-1}).lean(),
+      GiftCode.countDocuments({claimedBy:telegramId}),GiftCardCode.countDocuments({claimedBy:telegramId,claimed:true}),
+      WithdrawalRequest.countDocuments({telegramId}),WithdrawalLog.countDocuments({telegramId}),User.countDocuments({referredBy:telegramId})
+    ]);
+    const joined=new Map(joins.map(x=>[String(x.chatId),x]));
+    const requested=new Set((user.channelJoinRequests||[]).map(String));
+    const channels=settings.channels.map(ch=>({chatId:String(ch.chatId),name:ch.name,forced:ch.forced!==false,recordedJoin:!!joined.get(String(ch.chatId)),recordedAt:joined.get(String(ch.chatId))?.createdAt||null,requestRecorded:requested.has(String(ch.chatId))}));
+    const configured=new Set(channels.map(ch=>ch.chatId));
+    res.json({user,channels,historicalJoins:joins.filter(x=>!configured.has(String(x.chatId))),counts:{giftClaims,giftCards,requests,paid,referrals}});
+  }catch{adminReadError(res)}
+});
+app.get("/api/admin/directory/:telegramId/history",checkAdmin,async(req,res)=>{
+  try{
+    const telegramId=String(req.params.telegramId);
+    if(!/^\d{1,24}$/.test(telegramId))return res.status(400).json({error:"Invalid Telegram user ID"});
+    const configs={
+      giftClaims:[GiftCode,{claimedBy:telegramId},"code amountPerUser active createdAt"],
+      giftCards:[GiftCardCode,{claimedBy:telegramId,claimed:true},"denomination claimedAt createdAt"],
+      requests:[WithdrawalRequest,{telegramId},"method amount payoutAmount taxAmount status gatewayName createdAt updatedAt"],
+      paid:[WithdrawalLog,{telegramId},"method amount gatewayName createdAt"],
+      referrals:[User,{referredBy:telegramId},adminUserFields]
+    };
+    const type=typeof req.query.type==="string"?req.query.type:"requests";
+    if(!Object.prototype.hasOwnProperty.call(configs,type))return res.status(400).json({error:"Unknown history type"});
+    const [model,filter,fields]=configs[type];
+    res.json(await adminPaged(model,filter,fields,adminPage(req)));
+  }catch{adminReadError(res)}
+});
+app.get("/api/admin/directory/:telegramId/membership",checkAdmin,async(req,res)=>{
+  try{
+    const telegramId=String(req.params.telegramId);
+    if(!/^\d{1,24}$/.test(telegramId))return res.status(400).json({error:"Invalid Telegram user ID"});
+    const chatId=typeof req.query.chatId==="string"?req.query.chatId:"";
+    const settings=await Settings.getSettings();
+    const ch=settings.channels.find(x=>String(x.chatId)===chatId);
+    if(!ch)return res.status(404).json({error:"Channel not configured"});
+    if(!await User.exists({telegramId}))return res.status(404).json({error:"User not found"});
+    let timer;
+    try{
+      const member=await Promise.race([bot.getChatMember(chatId,telegramId),new Promise((_,reject)=>{timer=setTimeout(()=>reject(new Error("Telegram timeout")),8000)})]);
+      const status=member.status;
+      const joined=["member","administrator","creator"].includes(status)||(status==="restricted"&&member.is_member===true);
+      res.json({chatId,status:joined?"joined":["left","kicked","restricted"].includes(status)?"not_joined":"unknown",checkedAt:new Date()});
+    }catch{res.json({chatId,status:"unknown",checkedAt:new Date()})}finally{clearTimeout(timer)}
+  }catch{adminReadError(res)}
+});
+app.get("/api/admin/channel-members",checkAdmin,async(req,res)=>{
+  try{
+    const chatId=typeof req.query.chatId==="string"?req.query.chatId:"";
+    if(!chatId||chatId.length>100)return res.status(400).json({error:"Channel ID required"});
+    const settings=await Settings.getSettings();
+    if(!settings.channels.some(x=>String(x.chatId)===chatId))return res.status(404).json({error:"Channel not configured"});
+    const p=await adminPaged(ChannelJoinLog,{chatId},"telegramId createdAt",adminPage(req));
+    const users=await User.find({telegramId:{$in:p.items.map(x=>x.telegramId)}}).select("telegramId username firstName verified banned").lean();
+    const byId=new Map(users.map(u=>[u.telegramId,u]));
+    p.items=p.items.map(x=>({...x,user:byId.get(x.telegramId)||null}));
+    res.json(p);
+  }catch{adminReadError(res)}
+});
+app.get("/api/admin/giftcode-claimants",checkAdmin,async(req,res)=>{
+  try{
+    const id=typeof req.query.id==="string"?req.query.id:"";
+    if(!mongoose.isValidObjectId(id))return res.status(400).json({error:"Invalid gift code ID"});
+    const {page,limit,skip}=adminPage(req);
+    const [gift]=await GiftCode.aggregate([{$match:{_id:new mongoose.Types.ObjectId(id)}},{$project:{code:1,amountPerUser:1,total:{$size:{$ifNull:["$claimedBy",[]]}},claimants:{$slice:[{$ifNull:["$claimedBy",[]]},skip,limit]}}}]);
+    if(!gift)return res.status(404).json({error:"Gift code not found"});
+    const users=await User.find({telegramId:{$in:gift.claimants}}).select("telegramId username firstName verified banned").lean();
+    const byId=new Map(users.map(u=>[u.telegramId,u]));
+    res.json({items:gift.claimants.map(telegramId=>({telegramId,user:byId.get(telegramId)||null,amount:gift.amountPerUser})),total:gift.total,page,limit,pages:Math.max(1,Math.ceil(gift.total/limit))});
+  }catch{adminReadError(res)}
+});
+
 app.post("/api/admin/users/unban", checkAdmin, async (req, res) => {
   const { telegramId } = req.body;
   const user = await User.findOne({ telegramId });
