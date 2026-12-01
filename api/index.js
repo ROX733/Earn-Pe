@@ -213,8 +213,10 @@ function generateGiftCode() {
 const withdrawalRequestSchema = new mongoose.Schema(
   {
     telegramId: { type: String, required: true },
-    method: { type: String, enum: ["upi", "giftcard"], default: "upi" },
+    method: { type: String, enum: ["upi", "giftcard", "wallet"], default: "upi" },
     upiId: { type: String, default: "" },
+    walletNumber: { type: String, default: "" },
+    gatewayName: { type: String, default: "" },
     amount: { type: Number, required: true },
     taxPercent: { type: Number, default: 0 },
     taxAmount: { type: Number, default: 0 },
@@ -227,6 +229,15 @@ const withdrawalRequestSchema = new mongoose.Schema(
   { timestamps: true }
 );
 const WithdrawalRequest = mongoose.models.WithdrawalRequest || mongoose.model("WithdrawalRequest", withdrawalRequestSchema);
+async function inTransaction(work) {
+  const session = await mongoose.startSession();
+  try {
+    let result;
+    await session.withTransaction(async () => { result = await work(session); });
+    return result;
+  } finally { await session.endSession(); }
+}
+
 
 const withdrawalLogSchema = new mongoose.Schema(
   {
@@ -572,22 +583,22 @@ async function handleStart(msg) {
 
 async function resolveUpiRequest(requestId, approve) {
   if (SAFE_MODE) return null;
-  const reqDoc = await WithdrawalRequest.findOneAndUpdate({_id:requestId,status:"pending"},{$set:{status:approve?"approved":"rejected"}},{new:true}).catch(()=>null);
+  const reqDoc = await inTransaction(async session => {
+    const doc = await WithdrawalRequest.findOneAndUpdate({_id:requestId,status:"pending",method:{$ne:"wallet"}},{$set:{status:approve?"approved":"rejected"}},{new:true,session});
+    if(!doc) return null;
+    if(!approve) { const result=await User.updateOne({telegramId:doc.telegramId},{$inc:{balance:doc.amount,__v:1}},{session}); if(!result.matchedCount) throw Error("Refund account missing"); }
+    else await WithdrawalLog.create([{telegramId:doc.telegramId,method:"upi",amount:doc.amount,gatewayName:"UPI"}],{session});
+    return doc;
+  });
   if (!reqDoc) return null;
-
   const user = await User.findOne({ telegramId: reqDoc.telegramId });
 
   if (!approve) {
-    if (user) {
-      await User.updateOne({_id:user._id},{$inc:{balance:reqDoc.amount,__v:1}});
-      user.balance += reqDoc.amount;
-    }
     await sendAlert(
       reqDoc.telegramId,
       `❌ *Withdrawal Rejected*\n\nAapka ₹${reqDoc.amount} ka UPI withdrawal reject hua. Amount refund kar diya gaya hai.\n💰 Balance: ₹${user ? user.balance : "-"}`
     );
   } else {
-    await WithdrawalLog.create({ telegramId: reqDoc.telegramId, method: "upi", amount: reqDoc.amount, gatewayName: "UPI" });
     await sendAlert(
       reqDoc.telegramId,
       `✅ *Withdrawal Approved*\n\n₹${reqDoc.payoutAmount} aapke UPI (\`${reqDoc.upiId}\`) pe bheja ja raha hai.`
@@ -1429,10 +1440,13 @@ app.post("/api/giftcode/claim", async (req, res) => {
 
   gift.claimedBy.push(telegramId);
   if (gift.claimedBy.length >= gift.maxClaims) gift.active = false;
-  await gift.save();
-
   user.balance += gift.amountPerUser;
-  await user.save();
+  await inTransaction(async session => {
+    const claimed = await GiftCode.updateOne({_id:gift._id,active:true,claimedBy:{$ne:telegramId},$expr:{$lt:[{$size:"$claimedBy"},"$maxClaims"]}},{$addToSet:{claimedBy:telegramId},$inc:{__v:1}},{session});
+    if(!claimed.modifiedCount) throw Error("Gift code already claimed or exhausted");
+    const credited=await User.updateOne({_id:user._id,banned:false},{$inc:{balance:gift.amountPerUser,__v:1}},{session});
+    if(!credited.modifiedCount) throw Error("Account unavailable");
+  });
 
   await sendAlert(telegramId, `🎁 *Gift Code Claimed!*\n\n+₹${gift.amountPerUser} aapke balance me add ho gaya.\n💰 Balance: ₹${user.balance}`);
 
@@ -1513,65 +1527,17 @@ app.post("/api/withdraw", async (req, res) => {
   const taxAmount = Math.round(((amt * taxPercent) / 100) * 100) / 100;
   const payoutAmount = Math.round((amt - taxAmount) * 100) / 100;
 
-  const payoutUrl = gateway.apiUrl.replace("{wallet}", walletNumber).replace("{amount}", payoutAmount);
-  // Reserve funds before contacting an external payment provider.
-  user.balance -= amt;
-  user.withdrawalsToday += 1;
-  user.walletNumber = walletNumber;
-  user.lastWalletWithdrawAt = new Date();
-  try { await user.save(); } catch(e) { if(e.name==="VersionError") return res.status(409).json({error:"Balance changed; reload before retrying"}); throw e; }
+  if (!user.verified && settings.verificationMode !== "disabled") return res.status(403).json({error:"Verification required"});
+  // Automatic provider payouts remain disabled until its response and idempotency contract is verified.
+  const request = await inTransaction(async session => {
+    const changed=await User.updateOne({_id:user._id,__v:user.__v,banned:false,balance:{$gte:amt}},{$inc:{balance:-amt,__v:1},$set:{withdrawalsToday:user.withdrawalsToday+1,lastWithdrawDate:t,lastWalletWithdrawAt:new Date(),walletNumber}},{session});
+    if(!changed.modifiedCount) throw Error("Balance changed; reload before retrying");
+    const [doc]=await WithdrawalRequest.create([{telegramId,method:"wallet",walletNumber,gatewayName:gateway.name,amount:amt,taxPercent,taxAmount,payoutAmount,status:"pending"}],{session});
+    return doc;
+  });
+  for(const id of ADMIN_TELEGRAM_IDS) await bot.sendMessage(id,"Wallet withdrawal pending manual payment: "+request.id+" | User "+telegramId+" | ₹"+payoutAmount).catch(()=>{});
+  res.json({success:true,status:"pending",requestId:request.id,balance:user.balance-amt,payoutAmount});
 
-  try {
-    const response = await fetch(payoutUrl);
-    const resultText = await response.text();
-    const gatewayResult = parseGatewayResult(resultText);
-
-    const maskedNumber = maskNumber(walletNumber);
-    const userLine = `👤 [${escapeMd(user.firstName || user.username || "User")}](${userDeepLink(user)}) (\`${telegramId}\`)`;
-    const taxLine = taxPercent > 0 ? `\n🧾 Tax (${taxPercent}%): ₹${taxAmount}` : "";
-
-    if (!gatewayResult.success) {
-      // Keep the reservation until the provider result is reconciled manually.
-      const failText = `❌ *Withdrawal Failed*\n\nReason: *${gatewayResult.reason}*\n💰 Amount: ₹${amt}\n🏦 Wallet: ${maskedNumber}\n🔌 Gateway: ${gateway.name}\n\nTry again ya doosra gateway try karo.`;
-      await sendAlert(telegramId, failText);
-
-      if (settings.payoutChannel?.chatId) {
-        bot
-          .sendMessage(
-            settings.payoutChannel.chatId,
-            `🔴 *WITHDRAWAL — FAILED*\n\n${userLine}\n💰 Amount: ₹${amt}${taxLine}\n🏦 Number: \`${maskedNumber}\`\n🔌 Gateway: *${gateway.name}*\n⚠️ Error: *${gatewayResult.reason}*\n📩 Response: \`${(resultText || "").slice(0, 200)}\``,
-            { parse_mode: "Markdown", disable_web_page_preview: true }
-          )
-          .catch((err) => console.error("Payout channel notify failed:", err.message));
-      }
-
-      return res.status(400).json({ error: `Withdrawal requires admin reconciliation: ${gatewayResult.reason}` });
-    }
-
-
-
-    await WithdrawalLog.create({ telegramId, method: "wallet", amount: amt, gatewayName: gateway.name });
-
-    await sendAlert(
-      telegramId,
-      `✅ *Withdrawal Successful*\n\n💸 Requested: ₹${amt}${taxLine}\n💵 Payout: ₹${payoutAmount}\n🏦 Wallet: ${maskedNumber}\n🔌 Gateway: ${gateway.name}\n💰 New Balance: ₹${user.balance}`
-    );
-
-    if (settings.payoutChannel?.chatId) {
-      bot
-        .sendMessage(
-          settings.payoutChannel.chatId,
-          `🟢 *WITHDRAWAL — SUCCESS*\n\n${userLine}\n💰 Amount: ₹${amt}${taxLine}\n💵 Payout: ₹${payoutAmount}\n🏦 Number: \`${maskedNumber}\`\n🔌 Gateway: *${gateway.name}*\n📩 Response: \`${(resultText || "").slice(0, 200)}\``,
-          { parse_mode: "Markdown", disable_web_page_preview: true }
-        )
-        .catch((err) => console.error("Payout channel notify failed:", err.message));
-    }
-
-    res.json({ success: true, balance: user.balance, requestedAmount: amt, taxPercent, taxAmount, payoutAmount, gatewayResponse: resultText });
-  } catch (err) {
-    console.error("Gateway payout failed:", err.message);
-    res.status(500).json({ error: "Gateway outcome uncertain; contact admin before retrying" });
-  }
 });
 
 // ---------- WITHDRAW — UPI (manual, admin-approved) ----------
@@ -1613,20 +1579,15 @@ app.post("/api/withdraw/upi", async (req, res) => {
   const taxAmount = Math.round(((amt * taxPercent) / 100) * 100) / 100;
   const payoutAmount = Math.round((amt - taxAmount) * 100) / 100;
 
-  user.balance -= amt;
-  user.withdrawalsToday += 1;
-  user.lastUpiWithdrawAt = new Date();
-  await user.save();
-
-  const reqDoc = await WithdrawalRequest.create({
-    telegramId,
-    upiId: cleanUpi,
-    amount: amt,
-    taxPercent,
-    taxAmount,
-    payoutAmount,
-    status: "pending",
+  if (!user.verified && settings.verificationMode !== "disabled") return res.status(403).json({error:"Verification required"});
+  if (user.referCount < (settings.minReferralsForWithdrawal||0) || (settings.maxWithdrawalAmount>0 && amt>settings.maxWithdrawalAmount)) return res.status(400).json({error:"Withdrawal eligibility not met"});
+  const reqDoc = await inTransaction(async session => {
+    const changed=await User.updateOne({_id:user._id,__v:user.__v,banned:false,balance:{$gte:amt}},{$inc:{balance:-amt,__v:1},$set:{withdrawalsToday:user.withdrawalsToday+1,lastWithdrawDate:t,lastUpiWithdrawAt:new Date()}},{session});
+    if(!changed.modifiedCount) throw Error("Balance changed; reload before retrying");
+    const [doc]=await WithdrawalRequest.create([{telegramId,upiId:cleanUpi,amount:amt,taxPercent,taxAmount,payoutAmount,status:"pending"}],{session});
+    return doc;
   });
+  user.balance -= amt;
 
   const text = `🟡 *New UPI Withdrawal Request*\n\n👤 User ID: \`${telegramId}\`\n💰 Amount: ₹${amt}\n🧾 Tax (${taxPercent}%): ₹${taxAmount}\n💵 Pay: ₹${payoutAmount}\n🏦 UPI ID: \`${cleanUpi}\``;
   const buttons = {
@@ -1698,25 +1659,20 @@ app.post("/api/giftcard/redeem", async (req, res) => {
   if (user.withdrawalsToday >= settings.withdrawalsPerDay) return res.status(400).json({ error: "Daily withdrawal limit reached" });
 
   const denom = Number(denomination);
+  if (!Number.isFinite(denom)||denom<=0) return res.status(400).json({error:"Invalid denomination"});
+  if (!user.verified && settings.verificationMode !== "disabled") return res.status(403).json({error:"Verification required"});
+  if (user.referCount < (settings.minReferralsForWithdrawal||0) || (settings.maxWithdrawalAmount>0 && denom>settings.maxWithdrawalAmount)) return res.status(400).json({error:"Withdrawal eligibility not met"});
   if (denom > user.balance) return res.status(400).json({ error: "Insufficient balance" });
 
-  // Atomically claim one unused code of this denomination — prevents two users
-  // grabbing the same code in a race condition.
-  const claimedCode = await GiftCardCode.findOneAndUpdate(
-    { denomination: denom, claimed: false },
-    { claimed: true, claimedBy: telegramId, claimedAt: new Date() },
-    { new: true }
-  );
-
-  if (!claimedCode) return res.status(400).json({ error: "Is denomination ka koi code stock me nahi hai" });
-
+  const claimedCode = await inTransaction(async session => {
+    const code=await GiftCardCode.findOneAndUpdate({denomination:denom,claimed:false},{$set:{claimed:true,claimedBy:telegramId,claimedAt:new Date()}},{new:true,session});
+    if(!code) throw Error("Gift card stock unavailable");
+    const changed=await User.updateOne({_id:user._id,__v:user.__v,banned:false,balance:{$gte:denom}},{$inc:{balance:-denom,__v:1},$set:{withdrawalsToday:user.withdrawalsToday+1,lastWithdrawDate:t,lastGiftCardWithdrawAt:new Date()}},{session});
+    if(!changed.modifiedCount) throw Error("Balance changed; reload before retrying");
+    await WithdrawalLog.create([{telegramId,method:"giftcard",amount:denom,gatewayName:"Google Play"}],{session});
+    return code;
+  });
   user.balance -= denom;
-  user.withdrawalsToday += 1;
-  user.lastGiftCardWithdrawAt = new Date();
-  await user.save();
-
-  await WithdrawalLog.create({ telegramId, method: "giftcard", amount: denom, gatewayName: "Google Play" });
-
   await sendAlert(
     telegramId,
     `🎮 *Google Play Code Redeemed!*\n\n💰 Value: ₹${denom}\n🔑 Code: \`${claimedCode.code}\`\n💳 New Balance: ₹${user.balance}`
@@ -1756,8 +1712,8 @@ app.get("/api/withdrawals/:telegramId", async (req, res) => {
     ...pendingUpi.map((w) => ({
       id: w._id,
       amount: w.amount,
-      method: "upi",
-      gateway: "UPI",
+      method: w.method || "upi",
+      gateway: w.gatewayName || "UPI",
       status: w.status,
       date: w.createdAt,
     })),
@@ -2248,7 +2204,7 @@ app.post("/api/admin/giftcode/delete", checkAdmin, async (req, res) => {
 });
 
 app.get("/api/admin/upi/list", checkAdmin, async (req, res) => {
-  const list = await WithdrawalRequest.find().sort({ createdAt: -1 }).limit(100);
+  const list = await WithdrawalRequest.find({method:{$ne:"wallet"}}).sort({ createdAt: -1 }).limit(100);
   res.json(list);
 });
 
@@ -2266,6 +2222,21 @@ app.post("/api/admin/upi/reject", checkAdmin, async (req, res) => {
   res.json({ success: true });
 });
 
+app.get("/api/admin/wallet/list",checkAdmin,async(req,res)=>res.json(await WithdrawalRequest.find({method:"wallet"}).sort({createdAt:-1}).limit(100)));
+app.post("/api/admin/wallet/resolve",checkAdmin,async(req,res)=>{
+  if(SAFE_MODE) return res.status(503).json({error:"Safe mode"});
+  const {requestId,action}=req.body;
+  if(!["paid","refund"].includes(action)) return res.status(400).json({error:"Choose paid or refund"});
+  const doc=await inTransaction(async session=>{
+    const w=await WithdrawalRequest.findOneAndUpdate({_id:requestId,method:"wallet",status:"pending"},{$set:{status:action==="paid"?"approved":"rejected"}},{new:true,session});
+    if(!w)return null;
+    if(action==="refund"){const result=await User.updateOne({telegramId:w.telegramId},{$inc:{balance:w.amount,__v:1}},{session});if(!result.matchedCount)throw Error("Refund account missing");}
+    else await WithdrawalLog.create([{telegramId:w.telegramId,method:"wallet",amount:w.amount,gatewayName:w.gatewayName}],{session});
+    return w;
+  });
+  if(!doc)return res.status(409).json({error:"Already resolved or not found"});
+  res.json({success:true,status:doc.status});
+});
 app.get("/api", (req, res) => res.send(`⚡ ${APP_NAME} backend is running.`));
 
 // ---------- LOCAL DEV ----------
