@@ -483,11 +483,7 @@ async function sendClaimBonusPrompt(chatId, telegramId) {
 // After verification, a user who hasn't filled the Claim Bonus form yet
 // always goes to claim.html first — the main mini app only opens after that.
 async function sendPostVerifyEntry(chatId, telegramId, user) {
-  if (!user || !user.claimedBonus) {
-    await sendClaimBonusPrompt(chatId, telegramId);
-  } else {
-    await sendMiniAppWelcome(chatId, telegramId);
-  }
+  await sendMiniAppWelcome(chatId, telegramId);
 }
 
 async function handleEntry(chatId, telegramId) {
@@ -723,11 +719,7 @@ async function editToClaimBonusButton(chatId, messageId, telegramId) {
 // Picks claim-bonus vs mini-app button depending on whether the user has
 // already filled the Claim Bonus form.
 async function editToPostVerifyButton(chatId, messageId, telegramId, user) {
-  if (!user || !user.claimedBonus) {
-    await editToClaimBonusButton(chatId, messageId, telegramId);
-  } else {
-    await editToMiniAppButton(chatId, messageId, telegramId);
-  }
+  await editToMiniAppButton(chatId, messageId, telegramId);
 }
 
 // ==================================================
