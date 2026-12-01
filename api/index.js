@@ -222,7 +222,7 @@ const withdrawalRequestSchema = new mongoose.Schema(
     taxPercent: { type: Number, default: 0 },
     taxAmount: { type: Number, default: 0 },
     payoutAmount: { type: Number, required: true },
-    status: { type: String, enum: ["pending", "approved", "rejected"], default: "pending" },
+    status: { type: String, enum: ["pending", "processing", "approved", "rejected"], default: "pending" },
     adminMessages: { type: [{ chatId: String, messageId: Number }], default: [] },
     channelMsgChatId: { type: String, default: "" },
     channelMsgId: { type: Number, default: null },
@@ -347,24 +347,13 @@ function escapeMd(text) {
 }
 
 function parseGatewayResult(responseText) {
-  const lower = String(responseText || "").toLowerCase();
-  if (lower.includes("insufficient")) return { success: false, reason: "Insufficient Balance" };
-  if (lower.includes("unauthorized") || lower.includes("invalid token") || lower.includes("auth fail") || lower.includes("bad auth")) {
-    return { success: false, reason: "Unauthorized Token" };
-  }
-  if (lower.includes("min payout") || lower.includes("minimum payout") || lower.includes("min amount") || lower.includes("minimum amount")) {
-    return { success: false, reason: "Min Payout" };
-  }
-  if (lower.includes("own account") || lower.includes("self account") || lower.includes("same account")) {
-    return { success: false, reason: "Own Account" };
-  }
-  if (lower.includes("account not found") || lower.includes("not found") || lower.includes("invalid account")) {
-    return { success: false, reason: "Not Found Account" };
-  }
-  if (lower.includes("fail") || lower.includes("declined") || lower.includes("rejected") || lower.includes("error")) {
-    return { success: false, reason: "Failed" };
-  }
-  return { success: true, reason: "Success" };
+  try {
+    const body=JSON.parse(responseText);
+    const status=typeof body?.status==="string"?body.status.trim().toLowerCase():"";
+    if(status==="success")return "success";
+    if(["failed","failure"].includes(status))return "failed";
+    return "pending";
+  } catch { return "pending"; }
 }
 
 async function getForcedPendingChannels(userId, channels) {
@@ -1503,15 +1492,31 @@ app.post("/api/withdraw", async (req, res) => {
   const payoutAmount = Math.round((amt - taxAmount) * 100) / 100;
 
   if (!user.verified && settings.verificationMode !== "disabled") return res.status(403).json({error:"Verification required"});
-  // Automatic provider payouts remain disabled until its response and idempotency contract is verified.
+  const payoutUrl = gateway.apiUrl.replace("{wallet}",encodeURIComponent(walletNumber)).replace("{amount}",String(payoutAmount));
+  if (!Number.isFinite(payoutAmount)||payoutAmount<=0) return res.status(400).json({error:"Invalid payout amount"});
+  try {if(new URL(payoutUrl).protocol!=="https:") throw Error();} catch {return res.status(400).json({error:"Gateway requires a valid HTTPS URL"});}
+  // Reserve funds and persist the request before the single external call.
   const request = await inTransaction(async session => {
     const changed=await User.updateOne({_id:user._id,__v:user.__v,banned:false,balance:{$gte:amt}},{$inc:{balance:-amt,__v:1},$set:{withdrawalsToday:user.withdrawalsToday+1,lastWithdrawDate:t,lastWalletWithdrawAt:new Date(),walletNumber}},{session});
     if(!changed.modifiedCount) throw Error("Balance changed; reload before retrying");
-    const [doc]=await WithdrawalRequest.create([{telegramId,requestKey,method:"wallet",walletNumber,gatewayName:gateway.name,amount:amt,taxPercent,taxAmount,payoutAmount,status:"pending"}],{session});
+    const [doc]=await WithdrawalRequest.create([{telegramId,requestKey,method:"wallet",walletNumber,gatewayName:gateway.name,amount:amt,taxPercent,taxAmount,payoutAmount,status:"processing"}],{session});
     return doc;
   });
-  for(const id of ADMIN_TELEGRAM_IDS) await bot.sendMessage(id,"Wallet withdrawal pending manual payment: "+request.id+" | User "+telegramId+" | ₹"+payoutAmount).catch(()=>{});
-  res.json({success:true,status:"pending",requestId:request.id,balance:user.balance-amt,payoutAmount});
+  let result="pending";
+  try {
+    const response=await fetch(payoutUrl,{signal:AbortSignal.timeout(20000),redirect:"error"});
+    if(response.ok)result=parseGatewayResult(await response.text());
+  } catch { /* Unknown result: never retry or refund automatically. */ }
+  const finalStatus=result==="success"?"approved":result==="failed"?"rejected":"pending";
+  await inTransaction(async session=>{
+    const doc=await WithdrawalRequest.findOneAndUpdate({_id:request._id,status:"processing"},{$set:{status:finalStatus}},{new:true,session});
+    if(!doc)throw Error("Payout state changed");
+    if(result==="success")await WithdrawalLog.create([{telegramId,method:"wallet",amount:amt,gatewayName:gateway.name}],{session});
+    if(result==="failed"){const refunded=await User.updateOne({_id:user._id},{$inc:{balance:amt,__v:1}},{session});if(!refunded.matchedCount)throw Error("Refund account missing");}
+  });
+  if(result==="pending")for(const id of ADMIN_TELEGRAM_IDS)await bot.sendMessage(id,"Wallet payout outcome unknown. Verify provider before marking paid or refunding: "+request.id).catch(()=>{});
+  await sendAlert(telegramId,result==="success"?"✅ Wallet payout successful: ₹"+payoutAmount:result==="failed"?"❌ Wallet payout failed. ₹"+amt+" refunded.":"Wallet payout pending confirmation. Do not retry.").catch(()=>{});
+  res.json({success:result!=="failed",status:finalStatus,requestId:request.id,balance:user.balance-(result==="failed"?0:amt),payoutAmount});
 
 });
 
@@ -1679,7 +1684,7 @@ app.post("/api/giftcard/redeem", async (req, res) => {
 app.get("/api/withdrawals/:telegramId", async (req, res) => {
   const { telegramId } = req.params;
   const completed = await WithdrawalLog.find({ telegramId }).sort({ createdAt: -1 }).limit(50);
-  const pendingUpi = await WithdrawalRequest.find({ telegramId, status: { $in: ["pending", "rejected"] } })
+  const pendingUpi = await WithdrawalRequest.find({ telegramId, status: { $in: ["pending", "processing", "rejected"] } })
     .sort({ createdAt: -1 })
     .limit(50);
 
@@ -2211,7 +2216,7 @@ app.post("/api/admin/wallet/resolve",checkAdmin,async(req,res)=>{
   const {requestId,action}=req.body;
   if(!["paid","refund"].includes(action)) return res.status(400).json({error:"Choose paid or refund"});
   const doc=await inTransaction(async session=>{
-    const w=await WithdrawalRequest.findOneAndUpdate({_id:requestId,method:"wallet",status:"pending"},{$set:{status:action==="paid"?"approved":"rejected"}},{new:true,session});
+    const w=await WithdrawalRequest.findOneAndUpdate({_id:requestId,method:"wallet",$or:[{status:"pending"},{status:"processing",updatedAt:{$lt:new Date(Date.now()-300000)}}]},{$set:{status:action==="paid"?"approved":"rejected"}},{new:true,session});
     if(!w)return null;
     if(action==="refund"){const result=await User.updateOne({telegramId:w.telegramId},{$inc:{balance:w.amount,__v:1}},{session});if(!result.matchedCount)throw Error("Refund account missing");}
     else await WithdrawalLog.create([{telegramId:w.telegramId,method:"wallet",amount:w.amount,gatewayName:w.gatewayName}],{session});
