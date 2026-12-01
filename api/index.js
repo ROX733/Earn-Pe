@@ -259,9 +259,11 @@ const giftCardCodeSchema = new mongoose.Schema(
     claimed: { type: Boolean, default: false },
     claimedBy: { type: String, default: "" },
     claimedAt: { type: Date, default: null },
+    requestKey: { type: String, default: undefined },
   },
   { timestamps: true }
 );
+giftCardCodeSchema.index({claimedBy:1,requestKey:1},{unique:true,partialFilterExpression:{requestKey:{$type:"string"}}});
 const GiftCardCode = mongoose.models.GiftCardCode || mongoose.model("GiftCardCode", giftCardCodeSchema);
 
 // ==================================================
@@ -798,6 +800,17 @@ app.use(async (req, res, next) => {
   }
 });
 
+const financialActions=new Set(["/api/checkin","/api/spin/wheel","/api/giftcode/claim","/api/scratchcard/claim","/api/withdraw","/api/withdraw/upi","/api/giftcard/redeem"]);
+app.use(async(req,res,next)=>{
+  if(req.method!=="POST"||!financialActions.has(req.path))return next();
+  try{
+    const user=await User.findOne({telegramId:req.body.telegramId});
+    const settings=await Settings.getSettings();
+    if(!user||user.banned||!settings.botEnabled||(!user.verified&&settings.verificationMode!=="disabled"))return res.status(403).json({error:"Account verification required or access restricted"});
+    if((await getForcedPendingChannels(user.telegramId,settings.channels)).length)return res.status(403).json({error:"Join required channels before claiming rewards or withdrawing"});
+    next();
+  }catch(e){next(e)}
+});
 function checkAdmin(req, res, next) {
   const pass = req.headers["x-admin-password"];
   if (pass !== ADMIN_PASSWORD) return res.status(401).json({ error: "Unauthorized" });
@@ -1176,48 +1189,36 @@ app.post("/api/verify", async (req, res) => {
     return res.json({ banned: true });
   }
 
-  user.verified = true;
-  await user.save();
-
-  if (referrer && !skipReferralBonus) await creditReferralBonus(user, referrer);
+  await finishVerification(user, settings, !skipReferralBonus);
 
   if (chatId && messageId) await editToPostVerifyButton(chatId, messageId, telegramId, user);
 
   res.json({ verified: true });
 });
 
-async function creditReferralBonus(user, referrer) {
-  if (SAFE_MODE) return;
-  if (!referrer || referrer.banned) return;
-  const settings = await Settings.getSettings();
-  referrer.referCount += 1;
-  let alertText;
-
-  if (settings.referMode === "chance") {
-    referrer.spinChances = (referrer.spinChances || 0) + 1;
-    alertText = `🎉 *1 Spin* Credited to Your Balance!\n\n👤 Invited: \`${user.telegramId}\``;
-  } else {
-    referrer.balance += settings.referAmount;
-    alertText = `🎉 *₹${settings.referAmount}* Credited to Your Balance!\n\n👤 Invited: \`${user.telegramId}\``;
-  }
-
-  // Scratch Card — only for fixed-amount refer mode, every Nth referral
-  let earnedScratchCard = false;
-  if (settings.referMode === "amount" && settings.scratchCardReferThreshold > 0 && referrer.referCount % settings.scratchCardReferThreshold === 0) {
-    referrer.pendingScratchCards = (referrer.pendingScratchCards || 0) + 1;
-    earnedScratchCard = true;
-  }
-
-  await referrer.save();
-  await sendAlert(referrer.telegramId, alertText);
-
-  if (earnedScratchCard) {
-    await bot.sendMessage(referrer.telegramId, `🎊 *YOU WON A SCRATCH CARD!*\n\nOpen the Mini App for rewards.`, {
-      parse_mode: "Markdown",
-      reply_markup: {
-        inline_keyboard: [[{ text: "🎟️ Claim Scratch Card", web_app: { url: `${APP_URL}/scratch-card.html?uid=${referrer.telegramId}` } }]],
-      },
-    }).catch((err) => console.error("scratch card notify failed:", err.message));
+// Mark verified and credit the referrer in the same database transaction.
+async function finishVerification(user, settings, credit, captcha=false){
+  const result=await inTransaction(async session=>{
+    const filter={_id:user._id,verified:false,banned:false};
+    if(captcha){filter.captchaAnswer=user.captchaAnswer;filter.captchaExpiresAt={$gt:new Date()};}
+    const verified=await User.findOneAndUpdate(filter,{$set:{verified:true,captchaAnswer:null,captchaExpiresAt:null},$inc:{__v:1}},{new:true,session});
+    if(!verified){const current=await User.findById(user._id).session(session);if(current?.verified&&!current.banned)return null;throw Error("Verification changed; reopen and retry");}
+    if(SAFE_MODE||!credit||!verified.referredBy||verified.referredBy===verified.telegramId)return null;
+    const ref=await User.findOne({telegramId:verified.referredBy,banned:false}).session(session);
+    if(!ref)return null;
+    const inc={referCount:1,__v:1};
+    if(settings.referMode==="chance")inc.spinChances=1;
+    else{
+      if(!Number.isFinite(settings.referAmount)||settings.referAmount<0)throw Error("Invalid referral reward");
+      inc.balance=settings.referAmount;
+      if(settings.scratchCardReferThreshold>0&&(ref.referCount+1)%settings.scratchCardReferThreshold===0)inc.pendingScratchCards=1;
+    }
+    await User.updateOne({_id:ref._id},{$inc:inc},{session});
+    return {id:ref.telegramId,amount:inc.balance,spin:!!inc.spinChances,scratch:!!inc.pendingScratchCards};
+  });
+  if(result){
+    await sendAlert(result.id,result.spin?"🎉 1 Spin credited":"🎉 ₹"+result.amount+" referral reward credited").catch(()=>{});
+    if(result.scratch)await bot.sendMessage(result.id,"🎊 Scratch card earned! Open your Mini App.").catch(()=>{});
   }
 }
 
@@ -1277,12 +1278,8 @@ app.post("/api/captcha/submit", async (req, res) => {
 
   if (correct) {
     const referrer = user.referredBy ? await User.findOne({ telegramId: user.referredBy }) : null;
-    user.verified = true;
-    user.captchaAnswer = null;
-    user.captchaExpiresAt = null;
-    await user.save();
-
-    if (referrer) await creditReferralBonus(user, referrer);
+    const settings = await Settings.getSettings();
+    await finishVerification(user, settings, true, true);
     if (chatId && messageId) await editToPostVerifyButton(chatId, messageId, telegramId, user);
 
     return res.json({ passed: true });
@@ -1619,6 +1616,10 @@ app.get("/api/giftcard/denominations", async (req, res) => {
 // Instant redeem: user picks a denomination box, gets a code immediately, balance deducted
 app.post("/api/giftcard/redeem", async (req, res) => {
   const { telegramId, denomination } = req.body;
+  const requestKey=String(req.body.requestKey||"");
+  if(!/^[a-zA-Z0-9_-]{16,100}$/.test(requestKey))return res.status(400).json({error:"Invalid request key; reopen Mini App"});
+  const existing=await GiftCardCode.findOne({claimedBy:telegramId,requestKey,claimed:true});
+  if(existing)return res.json({success:true,code:existing.code,denomination:existing.denomination});
   const user = await User.findOne({ telegramId });
   if (!user) return res.status(404).json({ error: "User not found" });
   if (user.banned) return res.status(403).json({ error: "You are banned by an admin. Please contact admin." });
@@ -1647,7 +1648,7 @@ app.post("/api/giftcard/redeem", async (req, res) => {
   if (denom > user.balance) return res.status(400).json({ error: "Insufficient balance" });
 
   const claimedCode = await inTransaction(async session => {
-    const code=await GiftCardCode.findOneAndUpdate({denomination:denom,claimed:false},{$set:{claimed:true,claimedBy:telegramId,claimedAt:new Date()}},{new:true,session});
+    const code=await GiftCardCode.findOneAndUpdate({denomination:denom,claimed:false},{$set:{claimed:true,claimedBy:telegramId,claimedAt:new Date(),requestKey}},{new:true,session});
     if(!code) throw Error("Gift card stock unavailable");
     const changed=await User.updateOne({_id:user._id,__v:user.__v,banned:false,balance:{$gte:denom}},{$inc:{balance:-denom,__v:1},$set:{withdrawalsToday:user.withdrawalsToday+1,lastWithdrawDate:t,lastGiftCardWithdrawAt:new Date()}},{session});
     if(!changed.modifiedCount) throw Error("Balance changed; reload before retrying");
