@@ -67,6 +67,7 @@ const userSchema = new mongoose.Schema(
   },
   { timestamps: true }
 );
+userSchema.set("optimisticConcurrency", true);
 const User = mongoose.models.User || mongoose.model("User", userSchema);
 
 const channelJoinLogSchema = new mongoose.Schema(
@@ -198,6 +199,7 @@ const giftCodeSchema = new mongoose.Schema(
   },
   { timestamps: true }
 );
+giftCodeSchema.set("optimisticConcurrency", true);
 const GiftCode = mongoose.models.GiftCode || mongoose.model("GiftCode", giftCodeSchema);
 
 function generateGiftCode() {
@@ -229,7 +231,7 @@ const WithdrawalRequest = mongoose.models.WithdrawalRequest || mongoose.model("W
 const withdrawalLogSchema = new mongoose.Schema(
   {
     telegramId: { type: String, required: true },
-    method: { type: String, enum: ["wallet", "upi"], required: true },
+    method: { type: String, enum: ["wallet", "upi", "giftcard"], required: true },
     amount: { type: Number, required: true },
     gatewayName: { type: String, default: "UPI" },
   },
@@ -569,18 +571,16 @@ async function handleStart(msg) {
 }
 
 async function resolveUpiRequest(requestId, approve) {
-  const reqDoc = await WithdrawalRequest.findById(requestId).catch(() => null);
-  if (!reqDoc || reqDoc.status !== "pending") return null;
-
-  reqDoc.status = approve ? "approved" : "rejected";
-  await reqDoc.save();
+  if (SAFE_MODE) return null;
+  const reqDoc = await WithdrawalRequest.findOneAndUpdate({_id:requestId,status:"pending"},{$set:{status:approve?"approved":"rejected"}},{new:true}).catch(()=>null);
+  if (!reqDoc) return null;
 
   const user = await User.findOne({ telegramId: reqDoc.telegramId });
 
   if (!approve) {
     if (user) {
+      await User.updateOne({_id:user._id},{$inc:{balance:reqDoc.amount,__v:1}});
       user.balance += reqDoc.amount;
-      await user.save();
     }
     await sendAlert(
       reqDoc.telegramId,
@@ -1514,6 +1514,12 @@ app.post("/api/withdraw", async (req, res) => {
   const payoutAmount = Math.round((amt - taxAmount) * 100) / 100;
 
   const payoutUrl = gateway.apiUrl.replace("{wallet}", walletNumber).replace("{amount}", payoutAmount);
+  // Reserve funds before contacting an external payment provider.
+  user.balance -= amt;
+  user.withdrawalsToday += 1;
+  user.walletNumber = walletNumber;
+  user.lastWalletWithdrawAt = new Date();
+  try { await user.save(); } catch(e) { if(e.name==="VersionError") return res.status(409).json({error:"Balance changed; reload before retrying"}); throw e; }
 
   try {
     const response = await fetch(payoutUrl);
@@ -1525,7 +1531,7 @@ app.post("/api/withdraw", async (req, res) => {
     const taxLine = taxPercent > 0 ? `\n🧾 Tax (${taxPercent}%): ₹${taxAmount}` : "";
 
     if (!gatewayResult.success) {
-      // Gateway rejected the payout — refund nothing (balance was never deducted yet), just report.
+      // Keep the reservation until the provider result is reconciled manually.
       const failText = `❌ *Withdrawal Failed*\n\nReason: *${gatewayResult.reason}*\n💰 Amount: ₹${amt}\n🏦 Wallet: ${maskedNumber}\n🔌 Gateway: ${gateway.name}\n\nTry again ya doosra gateway try karo.`;
       await sendAlert(telegramId, failText);
 
@@ -1539,14 +1545,10 @@ app.post("/api/withdraw", async (req, res) => {
           .catch((err) => console.error("Payout channel notify failed:", err.message));
       }
 
-      return res.status(400).json({ error: `Withdrawal failed: ${gatewayResult.reason}` });
+      return res.status(400).json({ error: `Withdrawal requires admin reconciliation: ${gatewayResult.reason}` });
     }
 
-    user.balance -= amt;
-    user.withdrawalsToday += 1;
-    user.walletNumber = walletNumber;
-    user.lastWalletWithdrawAt = new Date();
-    await user.save();
+
 
     await WithdrawalLog.create({ telegramId, method: "wallet", amount: amt, gatewayName: gateway.name });
 
@@ -1568,7 +1570,7 @@ app.post("/api/withdraw", async (req, res) => {
     res.json({ success: true, balance: user.balance, requestedAmount: amt, taxPercent, taxAmount, payoutAmount, gatewayResponse: resultText });
   } catch (err) {
     console.error("Gateway payout failed:", err.message);
-    res.status(500).json({ error: "Gateway request failed, try again later" });
+    res.status(500).json({ error: "Gateway outcome uncertain; contact admin before retrying" });
   }
 });
 
