@@ -749,10 +749,12 @@ app.use((req, res, next) => {
 });
 const verificationPaths = new Set(["/api/verify","/api/captcha/generate","/api/captcha/submit","/api/captcha/fallback-check"]);
 app.use((req,res,next)=>{
-  if(req.method!=="POST" || !verificationPaths.has(req.path)) return next();
+  const protectedPost = new Set([...verificationPaths,"/api/recheck-channels","/api/checkin","/api/claim-bonus","/api/spin/wheel","/api/giftcode/claim","/api/scratchcard/claim","/api/withdraw","/api/withdraw/upi","/api/giftcard/redeem"]);
+  const match = req.method==="GET" && req.path.match(/^\/api\/(?:user|refer-history|withdrawals)\/([^/]+)$/);
+  if(!match && !(req.method==="POST" && protectedPost.has(req.path))) return next();
   try {
     const crypto = require("node:crypto");
-    const p = new URLSearchParams(req.body.initData || "");
+    const p = new URLSearchParams(req.headers["x-telegram-init-data"] || req.body?.initData || "");
     const hash = p.get("hash"); p.delete("hash");
     const check = [...p.entries()].sort(([a],[b])=>a<b?-1:a>b?1:0).map(([k,v])=>k+"="+v).join("\n");
     const key = crypto.createHmac("sha256","WebAppData").update(BOT_TOKEN).digest();
@@ -760,8 +762,8 @@ app.use((req,res,next)=>{
     const age = Date.now()/1000-Number(p.get("auth_date"));
     if(!hash || !/^[a-f0-9]{64}$/i.test(hash) || !crypto.timingSafeEqual(expected,Buffer.from(hash,"hex")) || !Number.isFinite(age) || age< -60 || age>3600) throw Error("invalid");
     const user = JSON.parse(p.get("user"));
-    if(!user.id || String(user.id)!==String(req.body.telegramId)) throw Error("invalid");
-    if(req.body.chatId && String(req.body.chatId)!==String(user.id)) throw Error("invalid");
+    if(!user.id || String(user.id)!==String(match ? decodeURIComponent(match[1]) : req.body?.telegramId)) throw Error("invalid");
+    if(req.body?.chatId && String(req.body.chatId)!==String(user.id)) throw Error("invalid");
     next();
   } catch { res.status(401).json({error:"Open verification from Telegram again"}); }
 });
@@ -1495,6 +1497,7 @@ app.post("/api/withdraw", async (req, res) => {
   }
 
   const amt = Number(amount);
+  if (!Number.isFinite(amt) || amt <= 0 || Math.abs(amt * 100 - Math.round(amt * 100)) > 1e-7) return res.status(400).json({ error: "Invalid amount" });
   if (amt < settings.walletMin || amt > settings.walletMax) {
     return res.status(400).json({ error: `Amount must be between ₹${settings.walletMin} and ₹${settings.walletMax}` });
   }
@@ -1598,6 +1601,7 @@ app.post("/api/withdraw/upi", async (req, res) => {
   if (!/^[\w.\-]{2,256}@[a-zA-Z]{2,64}$/.test(cleanUpi)) return res.status(400).json({ error: "Valid UPI ID enter karo (e.g. name@bank)" });
 
   const amt = Number(amount);
+  if (!Number.isFinite(amt) || amt <= 0 || Math.abs(amt * 100 - Math.round(amt * 100)) > 1e-7) return res.status(400).json({ error: "Invalid amount" });
   if (amt < settings.upiMin || amt > settings.upiMax) {
     return res.status(400).json({ error: `Amount must be between ₹${settings.upiMin} and ₹${settings.upiMax}` });
   }
