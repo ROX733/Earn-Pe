@@ -1775,47 +1775,54 @@ app.post("/api/admin/check-bot-admin", checkAdmin, async (req, res) => {
   res.json({ checked: settings.channels.length, missingAdmin, allGood: missingAdmin.length === 0 });
 });
 
-app.post("/api/admin/channels/add", checkAdmin, async (req, res) => {
-  const { name, url, chatId, forced } = req.body;
-  const isForced = forced !== false;
-
-  if (isForced) {
-    const isAdmin = await verifyBotIsAdmin(chatId);
-    if (!isAdmin) {
-      return res.status(400).json({ error: "Bot is not admin in this channel. Pehle bot ko channel me admin banao, phir add karo." });
-    }
-  }
-
-  const settings = await Settings.getSettings();
-  settings.channels.push({ name, url, chatId, forced: isForced, adminIssueNotified: false });
-  await settings.save();
-  res.json(settings.channels);
+function findAdminChannel(settings,identifier){
+  if(typeof identifier!=="string"||!identifier.trim())return {status:400,error:"Choose a channel or enter its Telegram chat ID."};
+  const id=identifier.trim(), exact=settings.channels.find(ch=>String(ch._id)===id);
+  if(exact)return {channel:exact};
+  const matches=settings.channels.filter(ch=>String(ch.chatId).toLowerCase()===id.toLowerCase());
+  if(matches.length>1)return {status:409,error:"Multiple channel records match. Choose the exact channel from the list."};
+  return matches.length?{channel:matches[0]}:{status:404,error:"Channel not found. Nothing was changed."};
+}
+app.post("/api/admin/channels/add",checkAdmin,async(req,res)=>{
+  try{
+    const {name,url,chatId,forced}=req.body;
+    if(typeof name!=="string"||!name.trim()||typeof url!=="string"||!url.trim()||typeof chatId!=="string"||!chatId.trim())return res.status(400).json({error:"Channel name, invite link and Telegram chat ID are required."});
+    const id=chatId.trim(),link=url.trim();
+    if(!/^(?:-\d{1,24}|@\w{5,32})$/.test(id))return res.status(400).json({error:"Enter a Telegram channel chat ID (for example -100…) or @username."});
+    try{const u=new URL(link);if(u.protocol!=="https:"||!["t.me","telegram.me"].includes(u.hostname.toLowerCase()))throw Error()}catch{return res.status(400).json({error:"Enter a valid https://t.me/ channel link."})}
+    if(forced!==undefined&&typeof forced!=="boolean")return res.status(400).json({error:"Force join must be ON or OFF."});
+    const isForced=forced!==false;
+    const settings=await Settings.getSettings();
+    if(settings.channels.some(ch=>String(ch.chatId).toLowerCase()===id.toLowerCase()))return res.status(409).json({error:"Channel is already configured."});
+    if(isForced&&!await verifyBotIsAdmin(id))return res.status(400).json({error:"Bot must be an admin in this channel before enabling force join."});
+    const doc=await Settings.findOneAndUpdate({_id:settings._id,"channels.chatId":{$ne:id}},{$push:{channels:{name:name.trim(),url:link,chatId:id,forced:isForced,adminIssueNotified:false}}},{new:true,runValidators:true});
+    if(!doc)return res.status(409).json({error:"Channel already added or settings changed. Refresh and retry."});
+    res.json(doc.channels);
+  }catch{return res.status(500).json({error:"Unable to add channel. Refresh the list before retrying."})}
 });
 
-app.post("/api/admin/channels/remove", checkAdmin, async (req, res) => {
-  const { channelId } = req.body;
-  const settings = await Settings.getSettings();
-  settings.channels = settings.channels.filter((c) => String(c._id) !== channelId);
-  await settings.save();
-  res.json(settings.channels);
+app.post("/api/admin/channels/remove",checkAdmin,async(req,res)=>{
+  try{
+    const settings=await Settings.getSettings(),result=findAdminChannel(settings,req.body.channelId);
+    if(!result.channel)return res.status(result.status).json({error:result.error});
+    const id=result.channel._id;
+    const doc=await Settings.findOneAndUpdate({_id:settings._id,"channels._id":id},{$pull:{channels:{_id:id}}},{new:true});
+    if(!doc)return res.status(404).json({error:"Channel no longer exists. Nothing was changed."});
+    res.json({success:true,removed:{name:result.channel.name,chatId:result.channel.chatId},channels:doc.channels});
+  }catch{return res.status(500).json({error:"Unable to remove channel. Refresh the list before retrying."})}
 });
 
-app.post("/api/admin/channels/toggle-force", checkAdmin, async (req, res) => {
-  const { channelId, forced } = req.body;
-  const settings = await Settings.getSettings();
-  const ch = settings.channels.id(channelId);
-  if (!ch) return res.status(404).json({ error: "Channel not found" });
-
-  if (forced) {
-    const isAdmin = await verifyBotIsAdmin(ch.chatId);
-    if (!isAdmin) {
-      return res.status(400).json({ error: "Bot is not admin in this channel — can't make it forced until bot is added as admin." });
-    }
-  }
-
-  ch.forced = !!forced;
-  await settings.save();
-  res.json(settings.channels);
+app.post("/api/admin/channels/toggle-force",checkAdmin,async(req,res)=>{
+  try{
+    const {channelId,forced}=req.body;
+    if(typeof forced!=="boolean")return res.status(400).json({error:"Choose ON or OFF."});
+    const settings=await Settings.getSettings(),result=findAdminChannel(settings,channelId);
+    if(!result.channel)return res.status(result.status).json({error:result.error});
+    if(forced&&!await verifyBotIsAdmin(result.channel.chatId))return res.status(400).json({error:"Bot must be a channel admin before enabling force join."});
+    const doc=await Settings.findOneAndUpdate({_id:settings._id,"channels._id":result.channel._id},{$set:{"channels.$.forced":forced}},{new:true,runValidators:true});
+    if(!doc)return res.status(404).json({error:"Channel not found. Nothing was changed."});
+    res.json({success:true,channel:{name:result.channel.name,chatId:result.channel.chatId,forced},channels:doc.channels});
+  }catch{return res.status(500).json({error:"Unable to update force join. Refresh and retry."})}
 });
 
 app.post("/api/admin/channels/recheck", checkAdmin, async (req, res) => {
@@ -2064,7 +2071,8 @@ app.post("/api/admin/payout-channel", checkAdmin, async (req, res) => {
 
 app.post("/api/admin/broadcast", checkAdmin, async (req, res) => {
   const { message, target, channelId } = req.body;
-  if (!message || !message.trim()) return res.status(400).json({ error: "Message required" });
+  if (typeof message !== "string" || !message.trim()) return res.status(400).json({ error: "Message required" });
+  if (!["bot","channel","all_channels"].includes(target)) return res.status(400).json({ error: "Select a valid broadcast target." });
 
   const settings = await Settings.getSettings();
 
@@ -2118,8 +2126,15 @@ app.post("/api/admin/broadcast", checkAdmin, async (req, res) => {
   res.json({ success: true, sentTo: "bot", sent, failed, total: users.length });
 });
 
+function validAdminAmount(value){
+  if(typeof value!=="number"&&typeof value!=="string")return false;
+  const s=String(value).trim();
+  return /^\d+(?:\.\d{1,2})?$/.test(s)&&Number.isFinite(Number(s))&&Number(s)>0&&Number(s)<=Number.MAX_SAFE_INTEGER/100;
+}
 app.post("/api/admin/balance/add", checkAdmin, async (req, res) => {
   const { telegramId, amount } = req.body;
+  if (!validAdminAmount(amount)) return res.status(400).json({ error: "Enter a positive amount with up to 2 decimal places." });
+  if (typeof telegramId !== "string" || !/^\d{1,24}$/.test(telegramId.trim())) return res.status(400).json({ error: "Valid Telegram user ID required." });
   const user = await User.findOne({ telegramId });
   if (!user) return res.status(404).json({ error: "User not found" });
   user.balance += Number(amount);
@@ -2130,6 +2145,8 @@ app.post("/api/admin/balance/add", checkAdmin, async (req, res) => {
 
 app.post("/api/admin/balance/deduct", checkAdmin, async (req, res) => {
   const { telegramId, amount } = req.body;
+  if (!validAdminAmount(amount)) return res.status(400).json({ error: "Enter a positive amount with up to 2 decimal places." });
+  if (typeof telegramId !== "string" || !/^\d{1,24}$/.test(telegramId.trim())) return res.status(400).json({ error: "Valid Telegram user ID required." });
   const user = await User.findOne({ telegramId });
   if (!user) return res.status(404).json({ error: "User not found" });
   user.balance = Math.max(0, user.balance - Number(amount));
@@ -2276,7 +2293,7 @@ app.post("/api/admin/users/unban", checkAdmin, async (req, res) => {
 
 app.post("/api/admin/giftcode/create", checkAdmin, async (req, res) => {
   const { maxClaims, amountPerUser } = req.body;
-  if (!maxClaims || !amountPerUser) return res.status(400).json({ error: "maxClaims and amountPerUser required" });
+  if (!Number.isSafeInteger(Number(maxClaims)) || Number(maxClaims) <= 0 || !validAdminAmount(amountPerUser)) return res.status(400).json({ error: "Enter a positive whole claim limit and positive reward amount (up to 2 decimals)." });
 
   let code;
   let attempts = 0;
