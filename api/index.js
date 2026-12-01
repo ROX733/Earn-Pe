@@ -2257,12 +2257,26 @@ if (require.main === module) {
     console.warn("BOT_MODE=polling: disable Telegram webhook before using this local-only mode");
     bot.startPolling().catch(err => console.error("Telegram polling failed:", err.message));
   } else if (process.env.AUTO_REGISTER_WEBHOOK === "true") {
-    bot.getMe().then(async me => {
-      if (me.username.toLowerCase() !== BOT_USERNAME.replace(/^@/, "").toLowerCase()) throw new Error("BOT_USERNAME does not match configured bot token");
-      const ok = await bot.setWebHook(`${APP_URL}/api/webhook`, { allowed_updates: ["message", "callback_query", "chat_join_request"], secret_token: TELEGRAM_WEBHOOK_SECRET });
-      if (!ok) throw new Error("Telegram rejected webhook registration");
-      console.log("Telegram webhook registered for @" + me.username);
-    }).catch(() => console.error("Telegram webhook registration failed; verify token, username, URL and webhook secret"));
+    async function registerWebhook(attempt=1) {
+      let stage="getMe";
+      try {
+        const me=await bot.getMe();
+        stage="username";
+        if (!me.username || me.username.toLowerCase() !== BOT_USERNAME.replace(/^@/, "").toLowerCase()) {
+          console.error("Telegram webhook registration blocked: BOT_USERNAME does not match token bot @"+(me.username||"unknown"));
+          return;
+        }
+        stage="setWebhook";
+        const ok=await bot.setWebHook(`${APP_URL}/api/webhook`,{allowed_updates:["message","callback_query","chat_join_request"],secret_token:TELEGRAM_WEBHOOK_SECRET});
+        if(!ok)throw Error("Rejected");
+        console.log("Telegram webhook registered for @"+me.username);
+      } catch(err) {
+        const code=Number(err.response?.statusCode||err.response?.body?.error_code||0);
+        console.error("Telegram webhook registration failed: stage="+stage+" HTTP="+(code||"unavailable")+" attempt="+attempt);
+        if(attempt<3 && code!==401 && code!==403 && code!==400) setTimeout(()=>registerWebhook(attempt+1),10000*attempt);
+      }
+    }
+    registerWebhook();
   }
 }
 
