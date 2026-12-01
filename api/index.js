@@ -2237,7 +2237,22 @@ if (require.main === module) {
   // Render runs a persistent HTTP web service. Telegram updates arrive via webhook.
   // Polling and webhooks must not be enabled together.
   app.listen(PORT, "0.0.0.0", () => console.log(`Earn Pe listening on port ${PORT}`));
-  connectDB().catch(err => console.error("Initial database connection failed:", err.message));
+  connectDB().then(async()=>{
+    // Isolated rollback probe: never touches user balances or payout providers.
+    const db=mongoose.connection.db;
+    const collection=db.collection("earnpe_transaction_probe");
+    try{await db.createCollection("earnpe_transaction_probe");}catch(e){if(e.code!==48)throw e;}
+    const session=await mongoose.startSession();
+    const id=new mongoose.Types.ObjectId();
+    try{
+      session.startTransaction();
+      await collection.insertOne({_id:id,createdAt:new Date()},{session});
+      if(!await collection.findOne({_id:id},{session}))throw Error("Transaction read failed");
+      await session.abortTransaction();
+      if(await collection.findOne({_id:id}))throw Error("Rollback failed");
+      console.log("Earn Pe transaction probe PASS: insert/read/rollback");
+    }finally{if(session.inTransaction())await session.abortTransaction();await session.endSession();}
+  }).catch(err=>console.error("Earn Pe transaction probe FAILED:",err.name));
   if (process.env.BOT_MODE === "polling") {
     console.warn("BOT_MODE=polling: disable Telegram webhook before using this local-only mode");
     bot.startPolling().catch(err => console.error("Telegram polling failed:", err.message));
