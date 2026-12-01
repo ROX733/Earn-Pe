@@ -870,6 +870,14 @@ app.post("/api/webhook", (req, res, next) => {
 
     if (update.message && update.message.text && /^\/start/.test(update.message.text)) {
       await handleStart(update.message);
+    } else if (update.message && /^\/admin(?:@\w+)?(?:\s|$)/i.test(update.message.text || "")) {
+      const msg = update.message;
+      if (msg.chat.type === "private" && ADMIN_TELEGRAM_IDS.includes(telegramId)) {
+        ravipanelAwaitingPassword.delete(telegramId);
+        await bot.sendMessage(msg.chat.id, "🔐 Admin Panel", { reply_markup: { inline_keyboard: [[{ text: "🛠️ Open Admin Panel", web_app: { url: `${APP_URL}/admin.html` } }]] } });
+      } else if (msg.chat.type === "private") {
+        await bot.sendMessage(msg.chat.id, "❌ Not authorized.");
+      }
     } else if (update.message && update.message.text && /^\/ravipanel/.test(update.message.text)) {
       await handleRavipanelCommand(update.message);
     } else if (update.message && telegramId && ravipanelAwaitingPassword.has(telegramId)) {
