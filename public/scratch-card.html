@@ -183,7 +183,7 @@
   tg?.ready(); tg?.expand();
 
   const params = new URLSearchParams(location.search);
-  const uid = params.get("uid") || tg?.initDataUnsafe?.user?.id || "";
+  const uid = String(tg?.initDataUnsafe?.user?.id || "");
 
   let cardsLeft = 0;
   let claiming = false;
@@ -207,7 +207,7 @@
   async function init() {
     if (!uid) { toast("Missing user ID — reopen from the bot"); return; }
     try {
-      const res = await fetch(`/api/user/${uid}`);
+      const res = await fetch(`/api/user/${uid}`, {headers:{"X-Telegram-Init-Data":tg?.initData||""}});
       const data = await res.json();
       if (!res.ok) { toast(data.error || "Failed to load"); return; }
       cardsLeft = data.pendingScratchCards || 0;
@@ -328,7 +328,7 @@
     try {
       const res = await fetch("/api/scratchcard/claim", {
         method: "POST", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ telegramId: uid }),
+        body: JSON.stringify({ telegramId: uid, initData: tg?.initData||"" }),
       });
       const data = await res.json();
       claiming = false;
