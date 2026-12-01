@@ -2291,6 +2291,13 @@ if (require.main === module) {
   if (process.env.BOT_MODE === "polling") {
     console.warn("BOT_MODE=polling: disable Telegram webhook before using this local-only mode");
     bot.startPolling().catch(err => console.error("Telegram polling failed:", err.message));
+  } else if (process.env.AUTO_REGISTER_WEBHOOK === "true") {
+    bot.getMe().then(async me => {
+      if (me.username.toLowerCase() !== BOT_USERNAME.replace(/^@/, "").toLowerCase()) throw new Error("BOT_USERNAME does not match configured bot token");
+      const ok = await bot.setWebHook(`${APP_URL}/api/webhook`, { allowed_updates: ["message", "callback_query", "chat_join_request"], secret_token: TELEGRAM_WEBHOOK_SECRET });
+      if (!ok) throw new Error("Telegram rejected webhook registration");
+      console.log("Telegram webhook registered for @" + me.username);
+    }).catch(() => console.error("Telegram webhook registration failed; verify token, username, URL and webhook secret"));
   }
 }
 
