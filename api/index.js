@@ -217,6 +217,7 @@ const withdrawalRequestSchema = new mongoose.Schema(
     upiId: { type: String, default: "" },
     walletNumber: { type: String, default: "" },
     gatewayName: { type: String, default: "" },
+    requestKey: { type: String, default: undefined },
     amount: { type: Number, required: true },
     taxPercent: { type: Number, default: 0 },
     taxAmount: { type: Number, default: 0 },
@@ -228,6 +229,7 @@ const withdrawalRequestSchema = new mongoose.Schema(
   },
   { timestamps: true }
 );
+withdrawalRequestSchema.index({telegramId:1,requestKey:1},{unique:true,partialFilterExpression:{requestKey:{$type:"string"}}});
 const WithdrawalRequest = mongoose.models.WithdrawalRequest || mongoose.model("WithdrawalRequest", withdrawalRequestSchema);
 async function inTransaction(work) {
   const session = await mongoose.startSession();
@@ -736,6 +738,11 @@ async function editToPostVerifyButton(chatId, messageId, telegramId, user) {
 // EXPRESS APP
 // ==================================================
 const app = express();
+// Express 4 does not forward rejected async route promises automatically.
+for(const method of ["get","post"]){
+  const original=app[method].bind(app);
+  app[method]=(route,...handlers)=>handlers.length?original(route,...handlers.map(fn=>typeof fn==="function"&&fn.length<4?function(req,res,next){try{Promise.resolve(fn(req,res,next)).catch(next)}catch(e){next(e)}}:fn)):original(route);
+}
 app.use(cors());
 app.use(express.json());
 app.get("/health", (_req, res) => res.status(200).json({ status: "ok" }));
@@ -1208,7 +1215,7 @@ async function creditReferralBonus(user, referrer) {
     await bot.sendMessage(referrer.telegramId, `🎊 *YOU WON A SCRATCH CARD!*\n\nOpen the Mini App for rewards.`, {
       parse_mode: "Markdown",
       reply_markup: {
-        inline_keyboard: [[{ text: "🎟️ Claim Scratch Card", web_app: { url: `${APP_URL}/scratchcard.html?uid=${referrer.telegramId}` } }]],
+        inline_keyboard: [[{ text: "🎟️ Claim Scratch Card", web_app: { url: `${APP_URL}/scratch-card.html?uid=${referrer.telegramId}` } }]],
       },
     }).catch((err) => console.error("scratch card notify failed:", err.message));
   }
@@ -1355,42 +1362,9 @@ app.post("/api/checkin", async (req, res) => {
 
 // ---------- CLAIM BONUS (one-time, right after verification) ----------
 
-app.post("/api/claim-bonus", async (req, res) => {
-  const { telegramId, name, username, realNumber, upiId, email, chatId, messageId } = req.body;
-  const user = await User.findOne({ telegramId });
-  if (!user) return res.status(404).json({ error: "User not found" });
-  if (user.banned) return res.status(403).json({ error: "You are banned by an admin. Please contact admin." });
-  if (!user.verified) return res.status(403).json({ error: "Please complete verification first" });
-  if (user.claimedBonus) return res.status(400).json({ error: "Bonus already claimed", balance: user.balance });
+app.post("/api/claim-bonus", async (req,res)=>{
+  return res.status(410).json({error:"Welcome form retired. Open the main Mini App from /start."});
 
-  if (!name || !name.trim() || !realNumber || !realNumber.trim() || !upiId || !upiId.trim() || !email || !email.trim()) {
-    return res.status(400).json({ error: "All fields are required" });
-  }
-  if (!/^\d{10}$/.test(realNumber.trim())) return res.status(400).json({ error: "Enter a valid 10-digit number" });
-  if (!/^\S+@\S+\.\S+$/.test(email.trim())) return res.status(400).json({ error: "Enter a valid email address" });
-
-  const settings = await Settings.getSettings();
-  if (!settings.botEnabled) return res.status(403).json({ error: "Bot is currently off" });
-
-  user.realName = name.trim();
-  if (username) user.username = String(username).replace(/^@/, "").trim();
-  user.realNumber = realNumber.trim();
-  user.upiId = upiId.trim();
-  user.email = email.trim();
-  user.claimedBonus = true;
-
-  const t = today();
-  const bonusAmount = settings.dailyCheckinAmount;
-  user.balance += bonusAmount;
-  // Counts as today's daily check-in too, so it isn't double-claimed the same day.
-  user.lastCheckinDate = t;
-  user.checkinStreak = 1;
-  await user.save();
-
-  await sendAlert(telegramId, `🎁 *Bonus Claimed!*\n\n+₹${bonusAmount} credited\n💰 Balance: ₹${user.balance}`);
-  if (chatId && messageId) await editToMiniAppButton(chatId, messageId, telegramId);
-
-  res.json({ success: true, amount: bonusAmount, balance: user.balance });
 });
 
 // ---------- SPIN WHEEL (referral chance reward) ----------
@@ -1482,6 +1456,10 @@ app.post("/api/scratchcard/claim", async (req, res) => {
 
 app.post("/api/withdraw", async (req, res) => {
   const { telegramId, walletNumber, gatewayId, amount } = req.body;
+  const requestKey=String(req.body.requestKey||"");
+  if(!/^[a-zA-Z0-9_-]{16,100}$/.test(requestKey))return res.status(400).json({error:"Invalid request key; reopen Mini App"});
+  const existing=await WithdrawalRequest.findOne({telegramId,requestKey});
+  if(existing)return res.json({success:true,status:existing.status,requestId:existing.id,payoutAmount:existing.payoutAmount});
   const user = await User.findOne({ telegramId });
   if (!user) return res.status(404).json({ error: "User not found" });
   if (user.banned) return res.status(403).json({ error: "You are banned by an admin. Please contact admin." });
@@ -1532,7 +1510,7 @@ app.post("/api/withdraw", async (req, res) => {
   const request = await inTransaction(async session => {
     const changed=await User.updateOne({_id:user._id,__v:user.__v,banned:false,balance:{$gte:amt}},{$inc:{balance:-amt,__v:1},$set:{withdrawalsToday:user.withdrawalsToday+1,lastWithdrawDate:t,lastWalletWithdrawAt:new Date(),walletNumber}},{session});
     if(!changed.modifiedCount) throw Error("Balance changed; reload before retrying");
-    const [doc]=await WithdrawalRequest.create([{telegramId,method:"wallet",walletNumber,gatewayName:gateway.name,amount:amt,taxPercent,taxAmount,payoutAmount,status:"pending"}],{session});
+    const [doc]=await WithdrawalRequest.create([{telegramId,requestKey,method:"wallet",walletNumber,gatewayName:gateway.name,amount:amt,taxPercent,taxAmount,payoutAmount,status:"pending"}],{session});
     return doc;
   });
   for(const id of ADMIN_TELEGRAM_IDS) await bot.sendMessage(id,"Wallet withdrawal pending manual payment: "+request.id+" | User "+telegramId+" | ₹"+payoutAmount).catch(()=>{});
@@ -1544,6 +1522,10 @@ app.post("/api/withdraw", async (req, res) => {
 
 app.post("/api/withdraw/upi", async (req, res) => {
   const { telegramId, upiId, amount } = req.body;
+  const requestKey=String(req.body.requestKey||"");
+  if(!/^[a-zA-Z0-9_-]{16,100}$/.test(requestKey))return res.status(400).json({error:"Invalid request key; reopen Mini App"});
+  const existing=await WithdrawalRequest.findOne({telegramId,requestKey});
+  if(existing)return res.json({success:true,status:existing.status,requestId:existing.id,payoutAmount:existing.payoutAmount});
   const user = await User.findOne({ telegramId });
   if (!user) return res.status(404).json({ error: "User not found" });
   if (user.banned) return res.status(403).json({ error: "You are banned by an admin. Please contact admin." });
@@ -1584,7 +1566,7 @@ app.post("/api/withdraw/upi", async (req, res) => {
   const reqDoc = await inTransaction(async session => {
     const changed=await User.updateOne({_id:user._id,__v:user.__v,banned:false,balance:{$gte:amt}},{$inc:{balance:-amt,__v:1},$set:{withdrawalsToday:user.withdrawalsToday+1,lastWithdrawDate:t,lastUpiWithdrawAt:new Date()}},{session});
     if(!changed.modifiedCount) throw Error("Balance changed; reload before retrying");
-    const [doc]=await WithdrawalRequest.create([{telegramId,upiId:cleanUpi,amount:amt,taxPercent,taxAmount,payoutAmount,status:"pending"}],{session});
+    const [doc]=await WithdrawalRequest.create([{telegramId,requestKey,upiId:cleanUpi,amount:amt,taxPercent,taxAmount,payoutAmount,status:"pending"}],{session});
     return doc;
   });
   user.balance -= amt;
@@ -2238,6 +2220,11 @@ app.post("/api/admin/wallet/resolve",checkAdmin,async(req,res)=>{
   res.json({success:true,status:doc.status});
 });
 app.get("/api", (req, res) => res.send(`⚡ ${APP_NAME} backend is running.`));
+app.use((err,req,res,next)=>{
+  if(res.headersSent)return next(err);
+  console.error("API error:",err.name);
+  res.status(err.name==="VersionError"||err.code===11000?409:500).json({error:"Request could not be completed. Refresh your balance and history before retrying."});
+});
 
 // ---------- LOCAL DEV ----------
 if (require.main === module) {
