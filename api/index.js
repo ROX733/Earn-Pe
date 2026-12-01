@@ -8,11 +8,10 @@ const TelegramBot = require("node-telegram-bot-api");
 // CONFIG — environment variables (see .env.example)
 // ==================================================
 const { BOT_TOKEN, BOT_USERNAME, MONGO_URI, ADMIN_PASSWORD, DEV_VERIFY_PASSWORD, ADMIN_TELEGRAM_IDS, APP_URL, TELEGRAM_WEBHOOK_SECRET } = require("./config");
-const RAVIPANEL_PASSWORD = ADMIN_PASSWORD;
 const APP_NAME = "Earn Pe";
 const POWERED_BY_HANDLE = "@ROXXOP";
-const POWERED_BY_LINK_TEXT = "ROLEX";
-const POWERED_BY_LINK_URL = "https://t.me/rolexMaker_Bot";
+const POWERED_BY_LINK_TEXT = "ROX";
+const POWERED_BY_LINK_URL = "https://t.me/ROXXOP";
 
 const PORT = process.env.PORT || 3000;
 
@@ -735,7 +734,6 @@ app.use(express.static(path.join(__dirname, "../public")));
 // Keep this guard before the database middleware and all API routes.
 const SAFE_MODE = process.env.SAFE_MODE !== "false";
 const safeModeBlockedRoutes = new Set([
-  "/api/verify", "/api/captcha/submit", "/api/captcha/fallback-check",
   "/api/checkin", "/api/claim-bonus", "/api/spin/wheel",
   "/api/giftcode/claim", "/api/scratchcard/claim",
   "/api/withdraw", "/api/withdraw/upi", "/api/giftcard/redeem",
@@ -748,6 +746,24 @@ app.use((req, res, next) => {
     return res.status(503).json({ error: "Rewards and payouts are temporarily disabled for safety", safeMode: true });
   }
   next();
+});
+const verificationPaths = new Set(["/api/verify","/api/captcha/generate","/api/captcha/submit","/api/captcha/fallback-check"]);
+app.use((req,res,next)=>{
+  if(req.method!=="POST" || !verificationPaths.has(req.path)) return next();
+  try {
+    const crypto = require("node:crypto");
+    const p = new URLSearchParams(req.body.initData || "");
+    const hash = p.get("hash"); p.delete("hash");
+    const check = [...p.entries()].sort(([a],[b])=>a<b?-1:a>b?1:0).map(([k,v])=>k+"="+v).join("\n");
+    const key = crypto.createHmac("sha256","WebAppData").update(BOT_TOKEN).digest();
+    const expected = crypto.createHmac("sha256",key).update(check).digest();
+    const age = Date.now()/1000-Number(p.get("auth_date"));
+    if(!hash || !/^[a-f0-9]{64}$/i.test(hash) || !crypto.timingSafeEqual(expected,Buffer.from(hash,"hex")) || !Number.isFinite(age) || age< -60 || age>3600) throw Error("invalid");
+    const user = JSON.parse(p.get("user"));
+    if(!user.id || String(user.id)!==String(req.body.telegramId)) throw Error("invalid");
+    if(req.body.chatId && String(req.body.chatId)!==String(user.id)) throw Error("invalid");
+    next();
+  } catch { res.status(401).json({error:"Open verification from Telegram again"}); }
 });
 app.get("/api/safe-mode", (_req, res) => res.json({ safeMode: SAFE_MODE, rewardsEnabled: !SAFE_MODE, payoutsEnabled: !SAFE_MODE }));
 
@@ -818,38 +834,6 @@ async function handleChatJoinRequest(joinReq) {
   }
 }
 
-// ---------- /ravipanel — in-bot Admin Panel access ----------
-const ravipanelAwaitingPassword = new Set(); // telegramIds currently being asked for the password
-
-async function handleRavipanelCommand(msg) {
-  const chatId = msg.chat.id;
-  const telegramId = String(msg.from.id);
-  if (!ADMIN_TELEGRAM_IDS.includes(telegramId)) {
-    await bot.sendMessage(chatId, "❌ Not authorized.");
-    return;
-  }
-  ravipanelAwaitingPassword.add(telegramId);
-  await bot.sendMessage(chatId, "🔐 *Admin Panel*\n\nPassword bhejo:", { parse_mode: "Markdown" });
-}
-
-async function handleRavipanelPasswordAttempt(msg) {
-  const chatId = msg.chat.id;
-  const telegramId = String(msg.from.id);
-  ravipanelAwaitingPassword.delete(telegramId);
-
-  if ((msg.text || "").trim() !== RAVIPANEL_PASSWORD) {
-    await bot.sendMessage(chatId, "❌ Galat password.");
-    return;
-  }
-
-  await bot.sendMessage(chatId, `✅ *Access Granted*`, {
-    parse_mode: "Markdown",
-    reply_markup: {
-      inline_keyboard: [[{ text: "🛠️ Open Admin Panel", web_app: { url: `${APP_URL}/admin.html` } }]],
-    },
-  });
-}
-
 app.post("/api/webhook", (req, res, next) => {
   if (req.headers["x-telegram-bot-api-secret-token"] !== TELEGRAM_WEBHOOK_SECRET) {
     return res.sendStatus(403);
@@ -865,15 +849,10 @@ app.post("/api/webhook", (req, res, next) => {
     } else if (update.message && /^\/admin(?:@\w+)?(?:\s|$)/i.test(update.message.text || "")) {
       const msg = update.message;
       if (msg.chat.type === "private" && ADMIN_TELEGRAM_IDS.includes(telegramId)) {
-        ravipanelAwaitingPassword.delete(telegramId);
         await bot.sendMessage(msg.chat.id, "🔐 Admin Panel", { reply_markup: { inline_keyboard: [[{ text: "🛠️ Open Admin Panel", web_app: { url: `${APP_URL}/admin.html` } }]] } });
       } else if (msg.chat.type === "private") {
         await bot.sendMessage(msg.chat.id, "❌ Not authorized.");
       }
-    } else if (update.message && update.message.text && /^\/ravipanel/.test(update.message.text)) {
-      await handleRavipanelCommand(update.message);
-    } else if (update.message && telegramId && ravipanelAwaitingPassword.has(telegramId)) {
-      await handleRavipanelPasswordAttempt(update.message);
     } else if (update.callback_query) {
       await handleCallbackQuery(update.callback_query);
     } else if (update.chat_join_request) {
@@ -1188,6 +1167,7 @@ app.post("/api/verify", async (req, res) => {
 });
 
 async function creditReferralBonus(user, referrer) {
+  if (SAFE_MODE) return;
   if (!referrer || referrer.banned) return;
   const settings = await Settings.getSettings();
   referrer.referCount += 1;
