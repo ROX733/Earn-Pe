@@ -1,10 +1,139 @@
 <!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Earn Pe — Admin</title><style>
-:root{color-scheme:dark;font-family:system-ui,-apple-system,Arial,sans-serif}*{box-sizing:border-box}body{margin:0;background:#101624;color:#f3f6ff;padding:20px}main{max-width:640px;margin:35px auto}.card{background:#1b2538;border:1px solid #34415b;border-radius:16px;padding:22px;margin-bottom:18px}h1{font-size:25px;margin:0 0 6px}h2{font-size:19px;margin:0 0 14px}p{color:#b6c4db;line-height:1.5}label{display:block;margin:18px 0 8px}input{width:100%;padding:14px;border-radius:10px;background:#101827;border:1px solid #5a6b88;color:white;font-size:16px}button{background:#f2c45a;color:#151b29;font-size:16px;font-weight:700;padding:13px 18px;border:0;border-radius:10px;margin:12px 8px 0 0;cursor:pointer}button:disabled{opacity:.55}button.secondary{background:#3a4b66;color:white}.msg{white-space:pre-wrap;overflow-wrap:anywhere;margin-top:14px}.error{color:#ff9e9e}.success{color:#8ce4ad}[hidden]{display:none!important}code{overflow-wrap:anywhere}
-select,textarea{width:100%;padding:12px;background:#101827;color:white;border:1px solid #5a6b88;border-radius:8px;font:inherit}details{margin:12px 0;border-top:1px solid #34415b;padding:12px 0}summary{cursor:pointer;font-weight:600}pre{white-space:pre-wrap;overflow-wrap:anywhere;max-height:420px;overflow:auto;font-size:12px}</style></head><body><main><h1>Earn Pe — Admin Panel</h1><p>Secure bot management and Telegram webhook setup.</p>
-<section id="login" class="card"><h2>Admin access</h2><label for="gatePass">Admin password</label><input id="gatePass" type="password" autocomplete="current-password" placeholder="Enter admin password"><button id="gateBtn" type="button">Unlock</button><div id="gateError" class="msg" role="status" aria-live="polite"></div></section>
-<section id="dashboard" hidden><div class="card"><h2>Telegram Bot Webhook</h2><p>Telegram /start requires a registered webhook. The backend uses the same secret token to verify incoming requests.</p><p>Expected URL: <code id="webhookUrl">https://earn-pe-3.onrender.com/api/webhook</code></p><button id="checkBtn" type="button">Check Webhook</button><button id="setBtn" type="button">Set / Repair Webhook</button><button id="logoutBtn" type="button" class="secondary">Lock Panel</button><div id="webhookStatus" class="msg" role="status" aria-live="polite"></div></div><div class="card"><h2>Safety</h2><p>Reward credits and payouts remain disabled in safe mode. Do not enable real-money payments until user authentication and balance updates are secured.</p><button id="safeBtn" type="button" class="secondary">Check Safe Mode</button><div id="safeStatus" class="msg" role="status"></div></div><div id="management"></div></section>
+  :root{
+    --bg:#ffffff; --bg2:#fff8ea;
+    --gold:#f59e0b; --gold2:#fbbf24;
+    --purple:#7c3aed; --purple2:#a855f7;
+    --green:#16a34a; --green2:#22c55e;
+    --yellow:#eab308; --red:#ef4444;
+    --card:#ffffff; --card2:#fffaf0;
+    --border:rgba(15,23,42,.08);
+    --text:#181322; --muted:#78748c;
+    --shadow:0 10px 26px -12px rgba(15,23,42,.12);
+    --ease:cubic-bezier(.22,1,.36,1);
+  }
+  *{box-sizing:border-box; -webkit-tap-highlight-color:transparent;}
+  body{
+    margin:0; font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;
+    background:
+      radial-gradient(circle at 10% -6%, rgba(245,158,11,.12), transparent 40%),
+      radial-gradient(circle at 92% 10%, rgba(124,58,237,.10), transparent 42%),
+      var(--bg);
+    color:var(--text); min-height:100vh; padding-bottom:40px;
+    animation:bodyFade .5s var(--ease) both;
+  }
+  @keyframes bodyFade{ from{opacity:0} to{opacity:1} }
+  .hidden{ display:none !important; }
+  .wrap{ max-width:560px; margin:0 auto; padding:0 16px; }
+  button{ transition:transform .16s var(--ease), box-shadow .16s var(--ease), opacity .16s var(--ease); }
+  button:active{ transform:scale(.96); }
+
+  /* Gate */
+  .gate{ min-height:100vh; display:flex; align-items:center; justify-content:center; padding:24px; }
+  .gate-card{ width:100%; max-width:340px; text-align:center; animation:fadeUp .5s var(--ease) both; }
+  @keyframes fadeUp{ from{opacity:0; transform:translateY(12px)} to{opacity:1; transform:translateY(0)} }
+  .gate-card h1{ font-size:20px; font-weight:800; margin-bottom:18px;
+    background:linear-gradient(135deg,var(--gold),var(--green)); -webkit-background-clip:text; background-clip:text; color:transparent; }
+  .gate-card input{
+    width:100%; padding:14px; border-radius:13px; border:1px solid var(--border); background:var(--bg2);
+    color:var(--text); font-size:15px; outline:none; text-align:center; margin-bottom:12px;
+    transition:border-color .16s var(--ease), background .16s var(--ease);
+  }
+  .gate-card input:focus{ border-color:var(--gold); background:#fff; }
+  .gate-card button{
+    width:100%; padding:14px; border:none; border-radius:13px; font-weight:800; font-size:15px; cursor:pointer;
+    background:linear-gradient(135deg,var(--purple2),var(--purple)); color:#fff;
+    box-shadow:0 10px 22px -8px rgba(124,58,237,.5);
+  }
+  .gate-err{ color:var(--red); font-size:12.5px; margin-top:10px; min-height:14px; }
+
+  /* Header + Tabs */
+  .header{ padding:18px 0 10px; font-size:20px; font-weight:800; animation:fadeDown .5s var(--ease) both; }
+  @keyframes fadeDown{ from{opacity:0; transform:translateY(-8px)} to{opacity:1; transform:translateY(0)} }
+  .tabs{ display:flex; gap:6px; overflow-x:auto; padding-bottom:10px; scrollbar-width:none; }
+  .tabs::-webkit-scrollbar{ display:none; }
+  .tab{
+    flex-shrink:0; padding:9px 14px; border-radius:11px; background:var(--card); border:1px solid var(--border);
+    color:var(--muted); font-size:12.5px; font-weight:700; cursor:pointer; white-space:nowrap;
+    box-shadow:var(--shadow); transition:color .18s var(--ease), background .18s var(--ease), transform .18s var(--ease);
+  }
+  .tab.active{ background:linear-gradient(135deg,var(--gold2),var(--gold)); color:#fff; border-color:transparent; box-shadow:0 8px 18px -6px rgba(245,158,11,.5); }
+
+  .panel{ display:none; padding-top:6px; }
+  .panel.active{ display:block; animation:panelIn .35s var(--ease) both; }
+  @keyframes panelIn{ from{opacity:0; transform:translateY(8px)} to{opacity:1; transform:translateY(0)} }
+
+  .card{ background:linear-gradient(155deg,var(--card),var(--card2)); border:1px solid var(--border); border-radius:17px; padding:16px; margin-bottom:14px; box-shadow:var(--shadow); }
+  .card h3{ margin:0 0 12px; font-size:14px; font-weight:800; }
+  .card .sub{ font-size:11.5px; color:var(--muted); margin:-8px 0 12px; line-height:1.5; }
+
+  .field{ margin-bottom:12px; }
+  .field label{ display:block; font-size:12px; font-weight:700; color:var(--muted); margin-bottom:6px; }
+  .field input, .field select{
+    width:100%; padding:11px 13px; border-radius:11px; border:1px solid var(--border); background:var(--bg2);
+    color:var(--text); font-size:13.5px; outline:none; transition:border-color .16s var(--ease), background .16s var(--ease);
+  }
+  .field input:focus, .field select:focus{ border-color:var(--gold); background:#fff; }
+  .row2{ display:flex; gap:10px; }
+  .row2 .field{ flex:1; }
+
+  .btn{
+    padding:11px 18px; border:none; border-radius:12px; font-weight:800; font-size:13px; cursor:pointer; color:#fff;
+    background:linear-gradient(135deg,var(--purple2),var(--purple)); box-shadow:0 8px 18px -6px rgba(124,58,237,.4);
+  }
+  .btn.green{ background:linear-gradient(135deg,var(--green2),var(--green)); box-shadow:0 8px 18px -6px rgba(34,197,94,.4); }
+  .btn.red{ background:linear-gradient(135deg,#f87171,var(--red)); box-shadow:0 8px 18px -6px rgba(239,68,68,.35); }
+  .btn.gold{ background:linear-gradient(135deg,var(--gold2),var(--gold)); box-shadow:0 8px 18px -6px rgba(245,158,11,.4); }
+  .btn.outline{ background:#fff; color:var(--text); border:1px solid var(--border); box-shadow:none; }
+  .btn.full{ width:100%; }
+  .btn.sm{ padding:8px 12px; font-size:12px; }
+
+  .toggle-row{ display:flex; align-items:center; justify-content:space-between; padding:10px 0; border-bottom:1px solid var(--border); }
+  .toggle-row:last-child{ border-bottom:none; }
+  .toggle-row span{ font-size:13px; font-weight:600; }
+  .switch{ position:relative; width:44px; height:24px; }
+  .switch input{ opacity:0; width:0; height:0; }
+  .slider{ position:absolute; inset:0; background:#e5e0f0; border-radius:24px; cursor:pointer; transition:.2s var(--ease); }
+  .slider::before{ content:""; position:absolute; width:18px; height:18px; left:3px; top:3px; background:#fff; border-radius:50%; transition:.2s var(--ease); box-shadow:0 2px 6px rgba(0,0,0,.2); }
+  input:checked + .slider{ background:linear-gradient(135deg,var(--green2),var(--green)); }
+  input:checked + .slider::before{ transform:translateX(20px); }
+
+  .list-item{
+    display:flex; align-items:center; justify-content:space-between; padding:12px 13px; gap:10px;
+    background:var(--bg2); border:1px solid var(--border); border-radius:13px; margin-top:8px; font-size:12.5px;
+    transition:transform .16s var(--ease); flex-wrap:wrap;
+  }
+  .list-item .meta{ color:var(--muted); font-size:11px; }
+  .list-item .actions{ display:flex; gap:6px; flex-wrap:wrap; }
+  .stat-grid{ display:grid; grid-template-columns:1fr 1fr; gap:10px; }
+  .stat-box{ background:var(--bg2); border:1px solid var(--border); border-radius:13px; padding:14px; text-align:center; }
+  .stat-box .v{ font-size:20px; font-weight:800; color:var(--gold); }
+  .stat-box .l{ font-size:11px; color:var(--muted); margin-top:2px; }
+
+  .json-output{
+    margin-top:12px; padding:14px; border-radius:12px; background:#181322; color:#e8e3f5;
+    font-family:'SF Mono', Consolas, monospace; font-size:11.5px; line-height:1.6; overflow-x:auto;
+    white-space:pre-wrap; word-break:break-word;
+  }
+
+  textarea{
+    width:100%; min-height:90px; padding:11px 13px; border-radius:11px; border:1px solid var(--border);
+    background:var(--bg2); color:var(--text); font-size:13.5px; outline:none; resize:vertical; font-family:inherit;
+    transition:border-color .16s var(--ease), background .16s var(--ease);
+  }
+  textarea:focus{ border-color:var(--gold); background:#fff; }
+
+  .toast{
+    position:fixed; left:50%; bottom:26px; transform:translateX(-50%) translateY(20px); z-index:60;
+    background:#181322; border:1px solid var(--border); color:#fff; font-size:13px; font-weight:600;
+    padding:12px 18px; border-radius:13px; opacity:0; pointer-events:none; transition:opacity .25s var(--ease), transform .25s var(--ease);
+    max-width:88%; text-align:center; box-shadow:0 12px 28px -10px rgba(15,23,42,.4);
+  }
+  .toast.show{ opacity:1; transform:translateX(-50%) translateY(0); }
+</style><style>[hidden]{display:none!important}main{max-width:560px;margin:auto;padding:16px}h1{font-size:20px}h2{font-size:16px}p{color:var(--muted);font-size:13px;line-height:1.5}button:disabled{opacity:.5}.msg{white-space:pre-wrap;overflow-wrap:anywhere;margin-top:10px;font-size:13px}.error{color:var(--red)}.success{color:var(--green)}details{margin:10px 0;border-top:1px solid var(--border);padding:10px 0}summary{cursor:pointer;font-size:14px;font-weight:700}pre{white-space:pre-wrap;overflow-wrap:anywhere;max-height:420px;overflow:auto;font-size:12px}#gatePass{width:100%;padding:14px;border:1px solid var(--border);border-radius:13px;background:var(--bg2);font-size:16px}#management .tabs{position:sticky;top:0;background:var(--bg);z-index:2;padding-top:8px}#management .card{margin-top:8px}.field input,.field select{font-size:16px}#dashboard>.card button{margin:4px} .stat-box .v{overflow-wrap:anywhere}</style></head><body><main><div class="header">Earn Pe — Admin</div>
+<section id="login" class="gate"><div class="gate-card"><h2>Admin access</h2><label for="gatePass">Admin password</label><input id="gatePass" type="password" autocomplete="current-password" placeholder="Enter admin password"><button id="gateBtn" type="button">Unlock</button><div id="gateError" class="msg" role="status" aria-live="polite"></div></div></section>
+<section id="dashboard" hidden><div class="card"><h2>Telegram Bot Webhook</h2><p>Telegram /start requires a registered webhook. The backend uses the same secret token to verify incoming requests.</p><p>Expected URL: <code id="webhookUrl">https://earn-pe-3.onrender.com/api/webhook</code></p><button id="checkBtn" class="btn" type="button">Check Webhook</button><button id="setBtn" class="btn gold" type="button">Set / Repair Webhook</button><button id="logoutBtn" type="button" class="btn outline">Lock Panel</button><div id="webhookStatus" class="msg" role="status" aria-live="polite"></div></div><div class="card"><h2>Safety</h2><p>Reward credits and payouts remain disabled in safe mode. Do not enable real-money payments until user authentication and balance updates are secured.</p><button id="safeBtn" class="btn" type="button" class="btn outline">Check Safe Mode</button><div id="safeStatus" class="msg" role="status"></div></div><div id="management"></div></section>
 </main><script>
 (()=>{'use strict';
 const $=id=>document.getElementById(id);let password='';
@@ -18,11 +147,11 @@ $('setBtn').addEventListener('click',async()=>{const b=$('setBtn');b.disabled=tr
 $('safeBtn').addEventListener('click',async()=>{try{const d=await api('/api/safe-mode','GET',false);show('safeStatus',d.safeMode?'Safe mode ON — payouts disabled':'WARNING: Safe mode OFF — verify security before payments',!d.safeMode)}catch(e){show('safeStatus',e.message,true)}});
 $('logoutBtn').addEventListener('click',()=>{password='';$('dashboard').hidden=true;$('login').hidden=false;show('gateError','Panel locked.')});
 const groups=[["Overview",[["Statistics","stats"],["Channel statistics","channel-stats"],["Current settings","settings"]]],["Bot & channels",[["Bot enabled","bot-toggle","enabled:b"],["Add channel","channels/add","name:s,url:s,chatId:s,forced:b"],["Remove channel","channels/remove","channelId:s"],["Force join","channels/toggle-force","channelId:s,forced:b"],["Recheck channels","channels/recheck",""],["Check bot admin","check-bot-admin",""],["Payout channel","payout-channel","chatId:s,name:s"],["Captcha channel","captcha-channel","chatId:s,name:s,url:s"]]],["Rewards",[["Referral","refer","referAmount:n,referMode:amount|chance"],["Spin wheel","spinwheel","segments:s"],["Leaderboard","leaderboard","displayCount:n,rewardCount:n,rewards:s,prizeBy:s,sponsor:s"],["Scratch card","scratchcard","referThreshold:n,minReward:n,maxReward:n"],["Daily check-in","daily-checkin","enabled:b,amount:n"],["Verification","verification-mode","mode:enabled|disabled|captcha"],["Captcha time","captcha-settings","captchaTimeSeconds:n"]]],["Withdrawals",[["Wallet settings","wallet-settings","enabled:b,min:n,max:n,taxPercent:n,cooldownMinutes:n"],["UPI settings","upi-settings","enabled:b,min:n,max:n,taxPercent:n,cooldownMinutes:n"],["Gift card settings","giftcard-settings","enabled:b,cooldownMinutes:n"],["Eligibility","withdraw-eligibility","minReferralsForWithdrawal:n,maxWithdrawalAmount:n"],["Daily limit","withdrawals-per-day","withdrawalsPerDay:n"],["Add gateway","gateways/add","name:s,apiUrl:s"],["Remove gateway","gateways/remove","gatewayId:s"],["UPI requests","upi/list"],["Approve UPI","upi/approve","requestId:s"],["Reject UPI","upi/reject","requestId:s"]]],["Users",[["User list","users"],["Add balance","balance/add","telegramId:s,amount:n"],["Deduct balance","balance/deduct","telegramId:s,amount:n"],["Ban","ban","identifier:s"],["Unban","users/unban","telegramId:s"]]],["Codes",[["Create gift code","giftcode/create","maxClaims:n,amountPerUser:n"],["Gift codes","giftcode/list"],["Delete gift code","giftcode/delete","id:s"],["Add gift card","giftcard/add-code","denomination:n,code:s"],["Gift card inventory","giftcard/codes"],["Delete gift card","giftcard/delete-code","id:s"]]],["Broadcast",[["Send broadcast","broadcast","message:s,target:bot|channel|all_channels,channelId:s"]]]];
-const root=$('management');
-for(const [group,actions] of groups){const card=document.createElement('section');card.className='card';const h=document.createElement('h2');h.textContent=group;card.append(h);root.append(card);
+const root=$('management');const tabs=document.createElement("nav");tabs.className="tabs";root.append(tabs);const panels=[];
+for(const [group,actions] of groups){const card=document.createElement('section');card.className='card panel';const tab=document.createElement('button');tab.className='tab';tab.textContent=group;tabs.append(tab);panels.push([tab,card]);tab.addEventListener('click',()=>{for(const [t,p] of panels){t.classList.toggle('active',t===tab);p.classList.toggle('active',p===card)}});if(panels.length===1){tab.classList.add('active');card.classList.add('active')}const h=document.createElement('h2');h.textContent=group;card.append(h);root.append(card);
 for(const [title,path,spec] of actions){const d=document.createElement('details'),s=document.createElement('summary'),f=document.createElement('form'),out=document.createElement('pre');s.textContent=title;d.append(s,f,out);card.append(d);const fields=[];
-for(const item of (spec||'').split(',').filter(Boolean)){const [name,type]=item.split(':');const label=document.createElement('label');label.textContent=name;let el;if(type==='b'||type.includes('|')){el=document.createElement('select');for(const v of (type==='b'?['','true','false']:['',...type.split('|')])){const o=document.createElement('option');o.value=v;o.textContent=v||'Select';el.append(o)}}else{el=document.createElement(name==='message'?'textarea':'input');if(type==='n'){el.type='number';el.step='any';el.min='0'}else if(name==='code')el.autocomplete='off';}label.append(el);f.append(label);fields.push([name,type,el]);}
-const b=document.createElement('button');b.type='submit';b.textContent=spec===undefined?'Load':'Apply';f.append(b);f.addEventListener('submit',async e=>{e.preventDefault();const body={};for(const [name,type,el] of fields){if(el.value==='')continue;body[name]=type==='n'?Number(el.value):type==='b'?el.value==='true':el.value;}if(spec!==undefined&&!confirm('Apply '+title+'?'))return;b.disabled=true;out.textContent='Loading...';try{const result=await api('/api/admin/'+path,spec===undefined?'GET':'POST',true,spec===undefined?undefined:body);out.textContent=JSON.stringify(result,null,2);}catch(err){out.textContent=err.message;}finally{b.disabled=false;}});}}
+for(const item of (spec||'').split(',').filter(Boolean)){const [name,type]=item.split(':');const label=document.createElement('label');label.className='field';label.textContent=name.replace(/([A-Z])/g,' $1');let el;if(type==='b'||type.includes('|')){el=document.createElement('select');for(const v of (type==='b'?['','true','false']:['',...type.split('|')])){const o=document.createElement('option');o.value=v;o.textContent=v||'Select';el.append(o)}}else{el=document.createElement(name==='message'?'textarea':'input');if(type==='n'){el.type='number';el.step='any';el.min='0'}else if(name==='code')el.autocomplete='off';}label.append(el);f.append(label);fields.push([name,type,el]);}
+const b=document.createElement('button');b.type='submit';b.className='btn full';b.textContent=spec===undefined?'Load':'Apply';f.append(b);f.addEventListener('submit',async e=>{e.preventDefault();const body={};for(const [name,type,el] of fields){if(el.value==='')continue;body[name]=type==='n'?Number(el.value):type==='b'?el.value==='true':el.value;}if(spec!==undefined&&!confirm('Apply '+title+'?'))return;b.disabled=true;out.textContent='Loading...';try{const result=await api('/api/admin/'+path,spec===undefined?'GET':'POST',true,spec===undefined?undefined:body);if(path==='stats'){out.replaceChildren();const grid=document.createElement('div');grid.className='stat-grid';for(const [k,v] of Object.entries(result)){const box=document.createElement('div');box.className='stat-box';const val=document.createElement('div');val.className='v';val.textContent=typeof v==='object'?(v?.name||'—'):String(v);const label=document.createElement('div');label.className='l';label.textContent=k.replace(/([A-Z])/g,' $1');box.append(val,label);grid.append(box)}out.append(grid)}else{out.textContent=JSON.stringify(result,null,2);out.className='json-output';}}catch(err){out.textContent=err.message;}finally{b.disabled=false;}});}}
 $('logoutBtn').addEventListener('click',()=>{root.querySelectorAll('pre').forEach(e=>e.textContent='');root.querySelectorAll('form').forEach(e=>e.reset());});
 })();
 </script></body></html>
