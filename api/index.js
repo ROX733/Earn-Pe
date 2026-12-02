@@ -278,6 +278,48 @@ const giftCardCodeSchema = new mongoose.Schema(
 giftCardCodeSchema.index({claimedBy:1,requestKey:1},{unique:true,partialFilterExpression:{requestKey:{$type:"string"}}});
 const GiftCardCode = mongoose.models.GiftCardCode || mongoose.model("GiftCardCode", giftCardCodeSchema);
 
+const adminActionSchema=new mongoose.Schema({
+  action:{type:String,required:true},actor:{type:String,required:true},outcome:{type:String,enum:["success","failed","partial"],required:true},
+  httpStatus:Number,details:{type:mongoose.Schema.Types.Mixed,default:{}}
+},{timestamps:true});
+adminActionSchema.index({createdAt:-1,_id:-1});
+const AdminAction=mongoose.models.AdminAction||mongoose.model("AdminAction",adminActionSchema);
+const userActivitySchema=new mongoose.Schema({
+  telegramId:{type:String,required:true},type:{type:String,required:true},title:{type:String,required:true},
+  amount:Number,balance:Number,detail:String,reference:String,status:String
+},{timestamps:true});
+userActivitySchema.index({telegramId:1,createdAt:-1,_id:-1});
+userActivitySchema.index({telegramId:1,type:1,reference:1});
+const UserActivity=mongoose.models.UserActivity||mongoose.model("UserActivity",userActivitySchema);
+async function writeUserActivity(session,telegramId,type,title,fields={}){
+  await UserActivity.create([{telegramId:String(telegramId),type,title,...fields}],{session});
+}
+async function writeAdminAction(action,actor,outcome,httpStatus,details){
+  try{await AdminAction.create({action,actor,outcome,httpStatus,details})}catch(e){console.error("Admin audit write failed:",e.name)}
+}
+function adminActionDetails(path,body,result){
+  const out={};
+  const allowed=["telegramId","identifier","channelId","chatId","name","gatewayId","requestId","id","action","target","enabled","forced","mode","type","amount","maxClaims","amountPerUser","denomination","referAmount","referMode","min","max","taxPercent","cooldownMinutes","withdrawalsPerDay","captchaTimeSeconds","minReferralsForWithdrawal","maxWithdrawalAmount","fixed","scratchMin","scratchMax","diceMin","diceMax","referThreshold","minReward","maxReward","displayCount","rewardCount","failPercent","failAction"];
+  for(const key of allowed){const val=body?.[key];if(typeof val==="boolean"||(typeof val==="number"&&Number.isFinite(val)))out[key]=val;else if(typeof val==="string")out[key]=val.slice(0,120)}
+  if(path==="broadcast"){out.buttonCount=Array.isArray(body?.buttons)?body.buttons.length:0;for(const key of ["sent","failed","total"])if(Number.isFinite(result?.[key]))out[key]=result[key]}
+  if(result&&typeof result==="object"&&!Array.isArray(result)){for(const key of ["telegramId","balance","modifiedCount","status","verificationMode","botEnabled","actualAmount"])if(typeof result[key]==="boolean"||typeof result[key]==="string"||Number.isFinite(result[key]))out[key]=result[key];if(result.removed?.name)out.channelName=String(result.removed.name).slice(0,120)}
+  return out;
+}
+function attachAdminAudit(req,res,actor){
+  if(req.method!=="POST"||req.adminAuditAttached)return;
+  req.adminAuditAttached=true;
+  const action=req.path.replace(/^\/api\/(?:admin\/|devverify\/)/,"");
+  const original=res.json.bind(res);let recorded=false;
+  res.json=function(data){
+    if(recorded)return original(data);
+    recorded=true;
+    const status=res.statusCode,outcome=status>=400||data?.success===false?"failed":Number(data?.failed)>0?"partial":"success";
+    // Do not persist raw request/response bodies, links, passwords, gift card codes or tokens.
+    writeAdminAction(action,actor,outcome,status,adminActionDetails(action,req.body,data)).then(()=>original(data),()=>original(data));
+    return res;
+  };
+}
+
 // ==================================================
 // DB CONNECTION (cached across serverless invocations)
 // ==================================================
@@ -635,6 +677,7 @@ async function handleCallbackQuery(query) {
     const approve = query.data.startsWith("upi_approve_");
     const requestId = query.data.replace(approve ? "upi_approve_" : "upi_reject_", "");
     const result = await resolveUpiRequest(requestId, approve);
+    await writeAdminAction(approve?"upi/approve":"upi/reject","Telegram admin "+telegramId,result?"success":"failed",result?200:409,{requestId,telegramId:result?.telegramId,amount:result?.amount});
     await bot.answerCallbackQuery(query.id, { text: result ? (approve ? "✅ Approved" : "❌ Rejected") : "Already processed" });
     return;
   }
@@ -773,7 +816,7 @@ app.use((req, res, next) => {
 const verificationPaths = new Set(["/api/verify","/api/captcha/generate","/api/captcha/submit","/api/captcha/fallback-check"]);
 app.use((req,res,next)=>{
   const protectedPost = new Set([...verificationPaths,"/api/recheck-channels","/api/checkin","/api/claim-bonus","/api/spin/wheel","/api/giftcode/claim","/api/scratchcard/claim","/api/withdraw","/api/withdraw/upi","/api/giftcard/redeem"]);
-  const match = req.method==="GET" && req.path.match(/^\/api\/(?:user|refer-history|withdrawals)\/([^/]+)$/);
+  const match = req.method==="GET" && req.path.match(/^\/api\/(?:user|refer-history|withdrawals|activity)\/([^/]+)$/);
   if(!match && !(req.method==="POST" && protectedPost.has(req.path))) return next();
   try {
     const crypto = require("node:crypto");
@@ -817,12 +860,14 @@ app.use(async(req,res,next)=>{
 function checkAdmin(req, res, next) {
   const pass = req.headers["x-admin-password"];
   if (pass !== ADMIN_PASSWORD) return res.status(401).json({ error: "Unauthorized" });
+  attachAdminAudit(req,res,"Admin panel (shared password)");
   next();
 }
 
 function checkDevVerifyAdmin(req, res, next) {
   const pass = req.headers["x-admin-password"] || req.body.adminPassword || req.query.adminPassword;
   if (pass !== DEV_VERIFY_PASSWORD && pass !== ADMIN_PASSWORD) return res.status(401).json({ error: "Unauthorized" });
+  attachAdminAudit(req,res,"Device verification panel");
   next();
 }
 
@@ -1137,6 +1182,7 @@ async function finishVerification(user, settings, credit, captcha=false){
     if(captcha){filter.captchaAnswer=user.captchaAnswer;filter.captchaExpiresAt={$gt:new Date()};}
     const verified=await User.findOneAndUpdate(filter,{$set:{verified:true,captchaAnswer:null,captchaExpiresAt:null},$inc:{__v:1}},{new:true,session});
     if(!verified){const current=await User.findById(user._id).session(session);if(current?.verified&&!current.banned)return null;throw Error("Verification changed; reopen and retry");}
+    await writeUserActivity(session,verified.telegramId,"verification","Account verified",{status:"completed"});
     if(SAFE_MODE||!credit||verified.deviceVerificationHoldReferral||!verified.referredBy||verified.referredBy===verified.telegramId)return null;
     const ref=await User.findOne({telegramId:verified.referredBy,banned:false}).session(session);
     if(!ref)return null;
@@ -1148,6 +1194,7 @@ async function finishVerification(user, settings, credit, captcha=false){
       if(settings.scratchCardReferThreshold>0&&(ref.referCount+1)%settings.scratchCardReferThreshold===0)inc.pendingScratchCards=1;
     }
     await User.updateOne({_id:ref._id},{$inc:inc},{session});
+    await writeUserActivity(session,ref.telegramId,"referral_reward",inc.spinChances?"Referral spin chance":"Referral reward",{...(inc.balance!==undefined?{amount:inc.balance}:{}),detail:inc.spinChances?"1 spin chance earned":inc.pendingScratchCards?"Scratch card also earned":"Eligible referral",reference:String(verified.telegramId),status:"credited"});
     return {id:ref.telegramId,amount:inc.balance,spin:!!inc.spinChances,scratch:!!inc.pendingScratchCards};
   });
   if(result){
@@ -1289,7 +1336,7 @@ app.post("/api/checkin", async (req, res) => {
   user.checkinStreak = user.lastCheckinDate === yesterday ? user.checkinStreak + 1 : 1;
   user.lastCheckinDate = t;
   user.balance += settings.dailyCheckinAmount;
-  await user.save();
+  await inTransaction(async session=>{await user.save({session});await writeUserActivity(session,telegramId,"daily_checkin","Daily check-in",{amount:settings.dailyCheckinAmount,balance:user.balance,status:"credited"});});
 
   await sendAlert(telegramId, `🎯 *Daily Check-in!*\n\n+₹${settings.dailyCheckinAmount}\n🔥 Streak: ${user.checkinStreak} din\n💰 Balance: ₹${user.balance}`);
 
@@ -1370,7 +1417,7 @@ app.post("/api/spin/wheel", async (req, res) => {
 
   user.spinChances -= 1;
   user.balance += reward;
-  await user.save();
+  await inTransaction(async session=>{await user.save({session});await writeUserActivity(session,telegramId,"spin","Spin wheel reward",{amount:reward,balance:user.balance,status:"credited"});});
 
   await sendAlert(telegramId, `🎡 *Spin Wheel Win!*\n\n+₹${reward}\n💰 Balance: ₹${user.balance}`);
 
@@ -1405,6 +1452,7 @@ app.post("/api/giftcode/claim", async (req, res) => {
     if(!claimed.modifiedCount) throw Error("Gift code already claimed or exhausted");
     const credited=await User.updateOne({_id:user._id,banned:false},{$inc:{balance:gift.amountPerUser,__v:1}},{session});
     if(!credited.modifiedCount) throw Error("Account unavailable");
+    await writeUserActivity(session,telegramId,"gift_code","Gift code reward",{amount:gift.amountPerUser,reference:String(gift._id),status:"credited"});
   });
 
   await sendAlert(telegramId, `🎁 *Gift Code Claimed!*\n\n+₹${gift.amountPerUser} aapke balance me add ho gaya.\n💰 Balance: ₹${user.balance}`);
@@ -1430,7 +1478,7 @@ app.post("/api/scratchcard/claim", async (req, res) => {
 
   user.pendingScratchCards -= 1;
   user.balance += reward;
-  await user.save();
+  await inTransaction(async session=>{await user.save({session});await writeUserActivity(session,telegramId,"scratch","Referral scratch reward",{amount:reward,balance:user.balance,status:"credited"});});
 
   await sendAlert(telegramId, `🎟️ *Scratch Card Opened!*\n\n+₹${reward} credited\n💰 Balance: ₹${user.balance}`);
 
@@ -2181,10 +2229,12 @@ app.post("/api/admin/balance/add", checkAdmin, async (req, res) => {
   if (typeof telegramId !== "string" || !/^\d{1,24}$/.test(telegramId.trim())) return res.status(400).json({ error: "Valid Telegram user ID required." });
   const user = await User.findOne({ telegramId });
   if (!user) return res.status(404).json({ error: "User not found" });
+  const previousBalance=user.balance;
   user.balance += Number(amount);
-  await user.save();
+  const actualAmount=user.balance-previousBalance;
+  await inTransaction(async session=>{await user.save({session});await writeUserActivity(session,telegramId,"admin_credit","Admin balance added",{amount:actualAmount,balance:user.balance,status:"completed"});});
   await sendAlert(telegramId, `💰 *Balance Added*\n\n+₹${amount} admin ne add kiya.\nNew Balance: ₹${user.balance}`);
-  res.json({ success: true, balance: user.balance });
+  res.json({ success: true, balance: user.balance, actualAmount });
 });
 
 app.post("/api/admin/balance/deduct", checkAdmin, async (req, res) => {
@@ -2193,10 +2243,12 @@ app.post("/api/admin/balance/deduct", checkAdmin, async (req, res) => {
   if (typeof telegramId !== "string" || !/^\d{1,24}$/.test(telegramId.trim())) return res.status(400).json({ error: "Valid Telegram user ID required." });
   const user = await User.findOne({ telegramId });
   if (!user) return res.status(404).json({ error: "User not found" });
+  const previousBalance=user.balance;
   user.balance = Math.max(0, user.balance - Number(amount));
-  await user.save();
+  const actualAmount=user.balance-previousBalance;
+  await inTransaction(async session=>{await user.save({session});await writeUserActivity(session,telegramId,"admin_debit","Admin balance deducted",{amount:actualAmount,balance:user.balance,status:"completed"});});
   await sendAlert(telegramId, `💸 *Balance Deducted*\n\n-₹${amount} admin ne deduct kiya.\nNew Balance: ₹${user.balance}`);
-  res.json({ success: true, balance: user.balance });
+  res.json({ success: true, balance: user.balance, actualAmount });
 });
 
 app.post("/api/admin/ban", checkAdmin, async (req, res) => {
@@ -2207,7 +2259,7 @@ app.post("/api/admin/ban", checkAdmin, async (req, res) => {
   if (!user) return res.status(404).json({ error: "User not found" });
   user.banned = true;
   user.banReason = "Banned by admin";
-  await user.save();
+  await inTransaction(async session=>{await user.save({session});await writeUserActivity(session,user.telegramId,"ban","Account restricted by admin",{status:"completed"});});
   res.json({ success: true, telegramId: user.telegramId });
 });
 
@@ -2331,7 +2383,7 @@ app.post("/api/admin/users/unban", checkAdmin, async (req, res) => {
   if (!user) return res.status(404).json({ error: "Not found" });
   user.banned = false;
   user.banReason = "";
-  await user.save();
+  await inTransaction(async session=>{await user.save({session});await writeUserActivity(session,user.telegramId,"unban","Account restriction removed",{status:"completed"});});
   res.json({ success: true });
 });
 
@@ -2395,6 +2447,42 @@ app.post("/api/admin/wallet/resolve",checkAdmin,async(req,res)=>{
   if(!doc)return res.status(409).json({error:"Already resolved or not found"});
   res.json({success:true,status:doc.status});
 });
+
+app.get("/api/admin/actions",checkAdmin,async(req,res)=>{
+  const {page,limit}=adminPage(req);
+  const [total,items]=await Promise.all([AdminAction.countDocuments(),AdminAction.find().sort({createdAt:-1,_id:-1}).skip((page-1)*limit).limit(limit).lean()]);
+  res.json({page,limit,total,items,hasMore:page*limit<total});
+});
+app.get("/api/activity/:telegramId",async(req,res)=>{
+  const telegramId=req.params.telegramId;
+  const user=await User.findOne({telegramId}).select("_id telegramId").lean();
+  if(!user)return res.status(404).json({error:"User not found"});
+  const {page,limit}=adminPage(req);
+  const category=String(req.query.category||"all");
+  const filters={all:null,rewards:["daily_checkin","spin","scratch","gift_code","welcome_bonus","referral_reward"],payments:["withdrawal","payout","giftcard"],account:["registration","verification","channel_join","referral_join","admin_credit","admin_debit","ban","unban"]};
+  if(!Object.prototype.hasOwnProperty.call(filters,category))return res.status(400).json({error:"Invalid activity category"});
+  const lit=v=>({$literal:v});
+  const event=(type,title,other={})=>({_id:1,type:lit(type),title:lit(title),createdAt:1,...other});
+  const union=(model,pipeline)=>({$unionWith:{coll:model.collection.name,pipeline}});
+  const pipeline=[
+    {$match:{telegramId}},{$project:{_id:1,type:1,title:1,createdAt:1,amount:1,balance:1,detail:1,status:1}},
+    union(User,[{$match:{telegramId}},{$project:event("registration","Account created",{status:lit("completed")})}]),
+    union(User,[{$match:{telegramId,"welcomeBonusClaim.claimedAt":{$type:"date"}}},{$project:event("welcome_bonus","Welcome bonus",{createdAt:"$welcomeBonusClaim.claimedAt",amount:"$welcomeBonusClaim.amount",detail:"$welcomeBonusClaim.type",status:lit("credited")})}]),
+    union(WithdrawalRequest,[{$match:{telegramId}},{$project:event("withdrawal","Withdrawal request",{amount:{$multiply:["$amount",-1]},detail:"$method",status:1,updatedAt:1})}]),
+    union(WithdrawalLog,[{$match:{telegramId}},{$project:event("payout","Payout recorded",{amount:1,detail:"$method",status:lit("recorded")})}]),
+    union(GiftCardCode,[{$match:{claimedBy:telegramId,claimed:true}},{$project:event("giftcard","Gift card redeemed",{createdAt:"$claimedAt",amount:{$multiply:["$denomination",-1]},status:lit("completed")})}]),
+    union(ChannelJoinLog,[{$match:{telegramId}},{$project:event("channel_join","Channel join recorded",{detail:"$chatId",status:lit("recorded")})}]),
+    union(User,[{$match:{referredBy:telegramId}},{$project:event("referral_join","Referral joined",{status:{$cond:["$banned","banned",{$cond:["$verified","verified","pending"]}]}})}]),
+    // Legacy gift claims have no individual timestamp. Exclude claims already recorded in the new ledger.
+    union(GiftCode,[{$match:{claimedBy:telegramId}},{$lookup:{from:UserActivity.collection.name,let:{ref:{$toString:"$_id"}},pipeline:[{$match:{telegramId,type:"gift_code",$expr:{$eq:["$reference","$$ref"]}}},{$limit:1}],as:"logged"}},{$match:{"logged.0":{$exists:false}}},{$project:event("gift_code","Gift code claimed (legacy)",{createdAt:lit(null),amount:"$amountPerUser",detail:lit("Claim date not recorded"),status:lit("recorded")})}])
+  ];
+  if(filters[category])pipeline.push({$match:{type:{$in:filters[category]}}});
+  pipeline.push({$sort:{createdAt:-1,_id:-1,type:1}},{$facet:{items:[{$skip:(page-1)*limit},{$limit:limit}],count:[{$count:"total"}]}});
+  const [result]=await UserActivity.aggregate(pipeline).allowDiskUse(true);
+  const total=result?.count?.[0]?.total||0;
+  res.json({page,limit,total,items:result?.items||[],hasMore:page*limit<total});
+});
+
 app.get("/api", (req, res) => res.send(`⚡ ${APP_NAME} backend is running.`));
 app.use((err,req,res,next)=>{
   if(res.headersSent)return next(err);
