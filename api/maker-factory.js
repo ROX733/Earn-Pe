@@ -47,7 +47,7 @@ function mount(app,config){
   let initialized;
   async function ready(){await config.connectDB();if(!initialized)initialized=Promise.all([Settings.init(),Order.init(),Tenant.init()]).catch(e=>{initialized=null;throw e});await initialized}
   async function settings(){return Settings.findOneAndUpdate({_id:"global"},{$setOnInsert:{enabled:false,pricePaise:0}},{upsert:true,new:true})}
-  function publicOrder(o){return {id:String(o._id),name:o.name,username:o.username,amount:o.pricePaise/100,qrUrl:o.qrUrl,status:o.status,createdAt:o.createdAt,providerOrder:o.providerOrder,providerReportedUtr:o.providerReportedUtr}}
+  function publicOrder(o){return {id:String(o._id),name:o.name,username:o.username,amount:o.pricePaise/100,qrUrl:o.qrUrl,status:o.status,createdAt:o.createdAt,providerOrder:o.providerOrder,providerReportedUtr:o.providerReportedUtr,expiresAt:new Date(new Date(o.createdAt).getTime()+300000),...(o.status==="paid"?{botId:o.botId}:{})}}
   async function startWorker(tenant){
     const id=String(tenant._id);if(workers.has(id))return workers.get(id).promise;
     if(workers.size>=maxTenants)fail("Hosting capacity reached.",503);
@@ -78,13 +78,12 @@ function mount(app,config){
   router.use(async(req,res,next)=>{try{req.owner=verifyMaker(req.headers["x-telegram-init-data"],makerToken);req.isOwner=config.ADMIN_TELEGRAM_IDS.includes(req.owner);await ready();res.setHeader("Cache-Control","no-store");next()}catch(e){res.status(e.status||503).json({error:e.status?e.message:"Maker unavailable"})}});
   const wrap=fn=>async(req,res)=>{try{await fn(req,res)}catch(e){res.status(e.status||503).json({error:e.status?e.message:"Request could not complete; refresh before retrying"})}};
   const ownerOnly=req=>{if(!req.isOwner)fail("Owner access required.",403)};
-  router.get("/settings",wrap(async(req,res)=>{const s=await settings();const count=await Tenant.countDocuments();res.json({enabled:s.enabled,price:s.pricePaise/100,isOwner:req.isOwner,capacity:maxTenants,used:count,automaticApproval:false})}));
+  router.get("/settings",wrap(async(req,res)=>{const s=await settings();const count=await Tenant.countDocuments();res.json({enabled:s.enabled,price:s.pricePaise/100,isOwner:req.isOwner,capacity:maxTenants,used:count,reserved:await Order.countDocuments({status:{$in:["pending","review"]}}),automaticApproval:false})}));
   router.post("/settings",wrap(async(req,res)=>{ownerOnly(req);const price=paise(req.body.price);if(price===null||typeof req.body.enabled!=="boolean")fail("Set a positive price and enabled status");await Settings.updateOne({_id:"global"},{$set:{pricePaise:price,enabled:req.body.enabled}},{upsert:true});res.json({success:true})}));
   router.get("/orders",wrap(async(req,res)=>{const filter=req.isOwner&&req.query.admin==="true"?{}:{owner:req.owner};const rows=await Order.find(filter).sort({createdAt:-1}).limit(50).lean();res.json({items:rows.map(publicOrder)})}));
   router.get("/bots",wrap(async(req,res)=>{const rows=await Tenant.find({owner:req.owner,status:"active"}).lean();res.json({items:rows.map(t=>({id:t._id,name:t.name,username:t.username,appUrl:origin+"/bots/"+t._id+"/index.html",adminUrl:origin+"/bots/"+t._id+"/admin.html",adminPassword:decrypt(t.passwordEncrypted,key)}))})}));
   router.post("/orders",wrap(async(req,res)=>exclusive(async()=>{
     const s=await settings();if(!s.enabled||!s.pricePaise)fail("Paid bot creation is disabled.",503);
-    if(await Tenant.countDocuments()>=maxTenants)fail("Hosting slots full; do not pay.",409);
     const token=typeof req.body.token==="string"?req.body.token.trim():"";if(!tokenPattern.test(token)||token.split(":")[0]===makerToken.split(":")[0]||token.split(":")[0]===config.BOT_TOKEN.split(":")[0])fail("Provide a new customer BotFather token.");
     const me=await telegram(token,"getMe");const botId=String(me.id);
     if(!me.is_bot||!me.username||botId!==token.split(":")[0])fail("Invalid bot identity.");
@@ -92,6 +91,7 @@ function mount(app,config){
     const webhook=await telegram(token,"getWebhookInfo");if(webhook.url)fail("This bot already has a webhook. Remove it from its previous hosting service yourself before continuing.",409);
     const pending=await Order.findOne({botId,status:{$in:["pending","review"]}}).sort({createdAt:-1});
     if(pending){if(pending.owner!==req.owner)fail("A payment order already exists for this bot.",409);return res.json(publicOrder(pending))}
+    const used=await Tenant.countDocuments();const reserved=await Order.countDocuments({status:{$in:["pending","review"]}});if(used+reserved>=maxTenants)fail("Hosting slots reserved or full. Do not pay.",409);
     const provider=await requestJson(FAM_ORIGIN+"/fam_create",{amount:s.pricePaise/100},{"X-API-Key":famKey});
     const p=provider.data?.data;if(!provider.ok||provider.data?.status!=="success"||!p?.order_id||paise(p.amount)!==s.pricePaise)fail("Payment provider could not create the correct order.",502);
     const qr=new URL(p.qr_url);if(qr.origin!==FAM_ORIGIN||!qr.pathname.startsWith("/qr_codes/"))fail("Unexpected QR URL.",502);
@@ -108,15 +108,16 @@ function mount(app,config){
     }
     res.json(publicOrder(await Order.findById(o._id)))
   }));
-  router.post("/orders/:id/cancel",wrap(async(req,res)=>{const o=await Order.findOne({_id:req.params.id,owner:req.owner,status:"pending"});if(!o)fail("Order cannot be cancelled.",409);fail("Contact the owner to cancel or reconcile this payment; do not pay an expired QR.",409)}));
+  router.post("/orders/:id/cancel",wrap(async(req,res)=>exclusive(async()=>{ownerOnly(req);if(req.body.noPaymentConfirmed!==true)fail("Check your bank records and confirm no payment was received.");const o=await Order.findOne({_id:req.params.id,status:"pending"});if(!o)fail("Order cannot be cancelled.",409);if(Date.now()-new Date(o.createdAt).getTime()<360000)fail("Wait until the payment QR has expired before cancelling.",409);await Order.updateOne({_id:o._id,status:"pending"},{$set:{status:"cancelled",reviewedAt:new Date(),approvedBy:req.owner},$unset:{tokenEncrypted:1}});res.json({success:true})})));
   router.post("/orders/:id/approve",wrap(async(req,res)=>exclusive(async()=>{
     ownerOnly(req);const utr=String(req.body.utr||"").trim();if(!/^\d{12}$/.test(utr)||req.body.bankReceiptConfirmed!==true)fail("Confirm a real bank receipt and enter its 12-digit UTR.");
     const o=await Order.findById(req.params.id);if(!o||!["pending","review","provisioning","paid"].includes(o.status))fail("Order unavailable.",404);
     if(o.utr&&o.utr!==utr)fail("A different bank receipt was already assigned.",409);
     let t=await Tenant.findById(o.botId);
     if(t&&t.orderId!==String(o._id))fail("Bot already belongs to a different order.",409);
+    if(o.status==="paid"&&t?.status==="active")return res.json({success:true,botId:o.botId});
     if(!t&&await Tenant.countDocuments()>=maxTenants)fail("Hosting slots full. Reconcile the payment manually.",409);
-    const token=decrypt(o.tokenEncrypted,key);
+    const token=decrypt(o.tokenEncrypted||t?.tokenEncrypted,key);
     const me=await telegram(token,"getMe");if(String(me.id)!==o.botId)fail("Bot token changed.",409);
     const hook=await telegram(token,"getWebhookInfo");
     if(hook.url&&hook.url!==origin+"/bots/"+o.botId+"/api/webhook")fail("Existing webhook detected. Do not overwrite another host.",409);
