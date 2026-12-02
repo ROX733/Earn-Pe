@@ -2080,10 +2080,32 @@ app.post("/api/admin/payout-channel", checkAdmin, async (req, res) => {
   res.json(settings.payoutChannel);
 });
 
+function parseBroadcastButtons(value){
+  if(value===undefined)return [];
+  if(!Array.isArray(value)||value.length>20)throw Error("Add up to 20 inline URL buttons.");
+  const rows=[];
+  let lastRow=-1;
+  for(const item of value){
+    if(!item||typeof item!=="object"||typeof item.text!=="string"||typeof item.url!=="string")throw Error("Each button needs a label and URL.");
+    const text=item.text.trim(),url=item.url.trim(),row=item.row;
+    if(!text||Array.from(text).length>64||!url||url.length>2048)throw Error("Button label must be 1–64 characters and URL must be valid.");
+    if(!Number.isInteger(row)||row<0||row>19||row<lastRow||row>lastRow+1)throw Error("Invalid button row order.");
+    let parsed;
+    try{parsed=new URL(url)}catch{throw Error("Enter a valid http, https or tg:// link.")}
+    if(!["http:","https:","tg:"].includes(parsed.protocol)||!parsed.hostname||parsed.username||parsed.password||/\s/.test(url))throw Error("Use a valid http, https or tg:// link.");
+    if(row!==lastRow){rows.push([]);lastRow=row}
+    if(rows[row].length>=4)throw Error("Use at most 4 buttons per row.");
+    rows[row].push({text,url});
+  }
+  return rows;
+}
 app.post("/api/admin/broadcast", checkAdmin, async (req, res) => {
-  const { message, target, channelId } = req.body;
+  const { message, target, channelId, buttons } = req.body;
   if (typeof message !== "string" || !message.trim()) return res.status(400).json({ error: "Message required" });
   if (!["bot","channel","all_channels"].includes(target)) return res.status(400).json({ error: "Select a valid broadcast target." });
+  let keyboard;
+  try{keyboard=parseBroadcastButtons(buttons)}catch(err){return res.status(400).json({error:err.message})}
+  const markup=keyboard.length?{reply_markup:{inline_keyboard:keyboard}}:{};
 
   const settings = await Settings.getSettings();
 
@@ -2092,9 +2114,13 @@ app.post("/api/admin/broadcast", checkAdmin, async (req, res) => {
   // Falls back to plain text if the HTML the admin typed doesn't parse.
   async function sendFormatted(chatId) {
     try {
-      return await bot.sendMessage(chatId, message, { parse_mode: "HTML" });
+      return await bot.sendMessage(chatId, message, { parse_mode: "HTML", ...markup });
     } catch (err) {
-      return await bot.sendMessage(chatId, message);
+      // Retry plain text only on Telegram\'s explicit HTML entity parsing error.
+      // A network failure may mean delivery already succeeded.
+      const detail=err.response?.body;
+      if(Number(detail?.error_code??err.response?.statusCode)===400&&/parse entities|unsupported start tag|can\'t find end tag/i.test(String(detail?.description||err.message||"")))return await bot.sendMessage(chatId,message,markup);
+      throw err;
     }
   }
 
@@ -2105,7 +2131,7 @@ app.post("/api/admin/broadcast", checkAdmin, async (req, res) => {
       await sendFormatted(channel.chatId);
       return res.json({ success: true, sentTo: "channel", channel: channel.name });
     } catch (err) {
-      return res.status(500).json({ error: "Failed to send to channel: " + err.message });
+      return res.status(502).json({ error: "Telegram did not confirm delivery. Check the channel before retrying." });
     }
   }
 
