@@ -1091,7 +1091,7 @@ app.post("/api/verify",async(req,res)=>{
     if(!settings.botEnabled)return res.status(403).json({error:"Bot is temporarily disabled"});
     if(user.verified){if(chatId&&messageId)await editToPostVerifyButton(chatId,messageId,telegramId,user);return res.json({verified:true})}
     if(settings.verificationMode==="captcha")return res.json({challengeRequired:true,reason:"Complete the security check."});
-    if(settings.verificationMode==="disabled"){await finishVerification(user,settings,true);if(chatId&&messageId)await editToPostVerifyButton(chatId,messageId,telegramId,user);return res.json({verified:true})}
+    if(settings.verificationMode==="disabled"&&!user.deviceVerificationChallenge){await finishVerification(user,settings,true);if(chatId&&messageId)await editToPostVerifyButton(chatId,messageId,telegramId,user);return res.json({verified:true})}
     const fingerprint=deviceSignal(req.body.fingerprint),canvasFingerprint=deviceSignal(req.body.canvasFingerprint),webglFingerprint=deviceSignal(req.body.webglFingerprint);
     const duplicate=await evaluateDeviceRisk(telegramId,{fingerprint,canvasFingerprint,webglFingerprint});
     // A client-side check is not a reliable proof of fraud; use a server-issued challenge rather than a ban.
@@ -1173,7 +1173,7 @@ app.post("/api/captcha/generate", async (req, res) => {
   const { telegramId } = req.body;
   const user = await User.findOne({ telegramId });
   if (!user) return res.status(404).json({ error: "User not found" });
-  if (user.banned) return res.status(403).json({ error: "You are banned by an admin. Please contact admin." });
+  if (user.banned) return res.status(403).json({ banned: true, reason: user.banReason || "Account banned by admin", error: "Account banned. Please contact admin." });
   if (user.verified) return res.json({ alreadyVerified: true });
 
   const settings = await Settings.getSettings();
@@ -1192,7 +1192,7 @@ app.post("/api/captcha/submit", async (req, res) => {
   const { telegramId, selectedAnswer, chatId, messageId } = req.body;
   const user = await User.findOne({ telegramId });
   if (!user) return res.status(404).json({ error: "User not found" });
-  if (user.banned) return res.status(403).json({ error: "You are banned by an admin. Please contact admin." });
+  if (user.banned) return res.status(403).json({ banned: true, reason: user.banReason || "Account banned by admin", error: "Account banned. Please contact admin." });
   if (user.verified) return res.json({ passed: true, alreadyVerified: true });
 
   const settings = await Settings.getSettings();
@@ -1221,7 +1221,7 @@ app.post("/api/captcha/fallback-check", async (req, res) => {
   const { telegramId, chatId, messageId } = req.body;
   const user = await User.findOne({ telegramId });
   if (!user) return res.status(404).json({ error: "User not found" });
-  if (user.banned) return res.status(403).json({ error: "You are banned by an admin. Please contact admin." });
+  if (user.banned) return res.status(403).json({ banned: true, reason: user.banReason || "Account banned by admin", error: "Account banned. Please contact admin." });
   if (user.verified) return res.json({ joined: true, verified: true });
 
   const settings = await Settings.getSettings();
