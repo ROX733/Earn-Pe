@@ -129,6 +129,7 @@ function mount(app,config){
     if(result!==true)fail("Webhook registration failed. Retry this same approved order.",502);
     await Tenant.updateOne({_id:o.botId},{$set:{status:"active"}});await Order.updateOne({_id:o._id},{$set:{status:"paid"},$unset:{tokenEncrypted:1}});res.json({success:true,botId:o.botId})
   })));
+  app.get("/api/maker/status",(_req,res)=>res.setHeader("Cache-Control","no-store").json({available:true}));
   app.use("/api/maker",router);
 }
 module.exports={mount,verifyMaker,paise,encrypt,decrypt};
