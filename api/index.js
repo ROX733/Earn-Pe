@@ -182,7 +182,8 @@ const settingsSchema = new mongoose.Schema({
   welcomeBonusFixed: { type: Number, default: 1 },
   welcomeBonusScratchMin: { type: Number, default: 1 },
   welcomeBonusScratchMax: { type: Number, default: 5 },
-  welcomeBonusDiceRewards: { type: [Number], default: [1,2,3,4,5,6] },
+  welcomeBonusDiceMin: { type: Number, default: 1 },
+  welcomeBonusDiceMax: { type: Number, default: 6 },
 
   // Daily check-in bonus
   dailyCheckinEnabled: { type: Boolean, default: true },
@@ -961,7 +962,7 @@ app.get("/api/user/:telegramId", async (req, res) => {
     pendingChannels,
 
     claimedBonus: user.claimedBonus,
-    welcomeBonus: { enabled: settings.welcomeBonusEnabled === true, type: settings.welcomeBonusType, fixed: settings.welcomeBonusFixed, scratchMin: settings.welcomeBonusScratchMin, scratchMax: settings.welcomeBonusScratchMax, diceRewards: settings.welcomeBonusDiceRewards, claim: user.welcomeBonusClaim || null },
+    welcomeBonus: { enabled: settings.welcomeBonusEnabled === true, type: settings.welcomeBonusType, fixed: settings.welcomeBonusFixed, scratchMin: settings.welcomeBonusScratchMin, scratchMax: settings.welcomeBonusScratchMax, diceMin: settings.welcomeBonusDiceMin, diceMax: settings.welcomeBonusDiceMax, claim: user.welcomeBonusClaim || null },
     realName: user.realName,
     username: user.username,
     firstName: user.firstName,
@@ -1307,17 +1308,17 @@ function bonusCents(value){
 function welcomeBonusConfig(settings){
   const type=settings.welcomeBonusType;
   const fixed=bonusCents(settings.welcomeBonusFixed),min=bonusCents(settings.welcomeBonusScratchMin),max=bonusCents(settings.welcomeBonusScratchMax);
-  const dice=Array.from(settings.welcomeBonusDiceRewards||[],bonusCents);
+  const diceMin=bonusCents(settings.welcomeBonusDiceMin),diceMax=bonusCents(settings.welcomeBonusDiceMax);
   if(type==="fixed"&&fixed!==null)return {type,fixed};
   if(type==="scratch"&&min!==null&&max!==null&&min<=max)return {type,min,max};
-  if(type==="dice"&&dice.length===6&&dice.every(n=>n!==null))return {type,dice};
+  if(type==="dice"&&diceMin!==null&&diceMax!==null&&diceMin<diceMax)return {type,min:diceMin,max:diceMax};
   return null;
 }
 function drawWelcomeBonus(config,randomInt=require("node:crypto").randomInt){
   if(config.type==="fixed")return {type:"fixed",amount:config.fixed/100};
   if(config.type==="scratch")return {type:"scratch",amount:randomInt(config.min,config.max+1)/100};
   const face=randomInt(1,7);
-  return {type:"dice",amount:config.dice[face-1]/100,diceFace:face};
+  return {type:"dice",amount:randomInt(config.min,config.max+1)/100,diceFace:face};
 }
 app.post("/api/claim-bonus",async(req,res)=>{
   const {telegramId}=req.body;
@@ -2034,7 +2035,7 @@ app.post("/api/admin/captcha-channel", checkAdmin, async (req, res) => {
 });
 
 app.post("/api/admin/welcome-bonus",checkAdmin,async(req,res)=>{
-  const {enabled,type,fixed,scratchMin,scratchMax,diceRewards}=req.body;
+  const {enabled,type,fixed,scratchMin,scratchMax,diceMin,diceMax}=req.body;
   if(typeof enabled!=="boolean"||!["fixed","scratch","dice"].includes(type))return res.status(400).json({error:"Choose a bonus type and ON/OFF status."});
   const settings=await Settings.getSettings();
   const patch={welcomeBonusEnabled:enabled,welcomeBonusType:type};
@@ -2044,14 +2045,13 @@ app.post("/api/admin/welcome-bonus",checkAdmin,async(req,res)=>{
     const min=bonusCents(scratchMin),max=bonusCents(scratchMax);
     if(min===null||max===null||min>max)return res.status(400).json({error:"Enter valid minimum and maximum rewards (max ≥ min)."});patch.welcomeBonusScratchMin=min/100;patch.welcomeBonusScratchMax=max/100;
   }else{
-    const values=typeof diceRewards==="string"?diceRewards.split(","):Array.isArray(diceRewards)?diceRewards:[];
-    const cents=values.map(bonusCents);
-    if(cents.length!==6||cents.some(n=>n===null))return res.status(400).json({error:"Enter six positive amounts in dice face order 1–6, separated by commas."});
-    patch.welcomeBonusDiceRewards=cents.map(n=>n/100);
+    const min=bonusCents(diceMin),max=bonusCents(diceMax);
+    if(min===null||max===null||min>=max)return res.status(400).json({error:"Enter valid positive dice rewards with maximum greater than minimum."});
+    patch.welcomeBonusDiceMin=min/100;patch.welcomeBonusDiceMax=max/100;
   }
   const updated=await Settings.findByIdAndUpdate(settings._id,{$set:patch},{new:true,runValidators:true});
   if(!updated)return res.status(409).json({error:"Settings changed. Refresh and retry."});
-  res.json({success:true,enabled:updated.welcomeBonusEnabled,type:updated.welcomeBonusType,fixed:updated.welcomeBonusFixed,scratchMin:updated.welcomeBonusScratchMin,scratchMax:updated.welcomeBonusScratchMax,diceRewards:updated.welcomeBonusDiceRewards});
+  res.json({success:true,enabled:updated.welcomeBonusEnabled,type:updated.welcomeBonusType,fixed:updated.welcomeBonusFixed,scratchMin:updated.welcomeBonusScratchMin,scratchMax:updated.welcomeBonusScratchMax,diceMin:updated.welcomeBonusDiceMin,diceMax:updated.welcomeBonusDiceMax});
 });
 app.post("/api/admin/daily-checkin", checkAdmin, async (req, res) => {
   const { enabled, amount } = req.body;
