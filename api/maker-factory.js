@@ -139,7 +139,7 @@ function mount(app,config){
   router.get("/orders",wrap(async(req,res)=>{const filter=req.isOwner&&req.query.admin==="true"?{}:{owner:req.owner};const rows=await Order.find(filter).sort({createdAt:-1}).limit(50).lean();res.json({items:rows.map(publicOrder)})}));
   router.get("/bots",wrap(async(req,res)=>{const rows=await Tenant.find({owner:req.owner,status:"active"}).lean();res.json({items:rows.map(t=>({id:t._id,name:t.name,username:t.username,appUrl:origin+"/bots/"+t._id+"/index.html",adminUrl:origin+"/bots/"+t._id+"/admin.html",adminPassword:decrypt(t.passwordEncrypted,key)}))})}));
   // Owner-only, single tenant smoke test; never create a fake payment order.
-  router.post("/test-bot",wrap(async(req,res)=>exclusive(async()=>{
+  const provisionTestBot=wrap(async(req,res)=>exclusive(async()=>{
     ownerOnly(req);
     const s=await settings();
     if(s.enabled||process.env.MAKER_CREATION_ENABLED==="true")fail("Test provisioning is only available while paid creation is disabled.",409);
@@ -167,7 +167,8 @@ function mount(app,config){
     if(result!==true)fail("Webhook registration failed; retry the same test bot.",502);
     await Tenant.updateOne({_id:id,status:"provisioning"},{$set:{status:"active"}});
     res.json({success:true,botId:id,username:me.username,test:true});
-  })));
+  }));
+  router.post("/test-bot",provisionTestBot);
   router.post("/orders",wrap(async(req,res)=>exclusive(async()=>{
     const s=await settings();if(!s.enabled||!s.pricePaise||!checkoutReady(s))fail("Paid bot creation is disabled or checkout is not configured.",503);
     const token=typeof req.body.token==="string"?req.body.token.trim():"";if(!tokenPattern.test(token)||token.split(":")[0]===makerToken.split(":")[0]||token.split(":")[0]===config.BOT_TOKEN.split(":")[0])fail("Provide a new customer BotFather token.");
@@ -229,6 +230,7 @@ function mount(app,config){
       req.owner=owner;req.isOwner=config.ADMIN_TELEGRAM_IDS.includes(owner);await ready();next()
     }catch(e){res.status(e.status||503).json({error:e.status?e.message:"Management unavailable"})}
   });
+  management.post("/test-bot",provisionTestBot);
   management.post("/login-code",wrap(async(req,res)=>exclusive(async()=>{
     const code=crypto.randomBytes(32).toString("hex"),digest=crypto.createHash("sha256").update(code).digest("hex");
     await LoginCode.deleteMany({owner:req.owner});
