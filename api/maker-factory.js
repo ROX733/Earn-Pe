@@ -138,6 +138,36 @@ function mount(app,config){
   router.post("/settings",wrap(async(req,res)=>{ownerOnly(req);const price=paise(req.body.price);if(price===null||typeof req.body.enabled!=="boolean")fail("Set a positive price and enabled status");if(req.body.enabled&&!checkoutReady(await settings()))fail("Configure and test payment before enabling.",409);await Settings.updateOne({_id:"global"},{$set:{pricePaise:price,enabled:req.body.enabled}},{upsert:true});res.json({success:true})}));
   router.get("/orders",wrap(async(req,res)=>{const filter=req.isOwner&&req.query.admin==="true"?{}:{owner:req.owner};const rows=await Order.find(filter).sort({createdAt:-1}).limit(50).lean();res.json({items:rows.map(publicOrder)})}));
   router.get("/bots",wrap(async(req,res)=>{const rows=await Tenant.find({owner:req.owner,status:"active"}).lean();res.json({items:rows.map(t=>({id:t._id,name:t.name,username:t.username,appUrl:origin+"/bots/"+t._id+"/index.html",adminUrl:origin+"/bots/"+t._id+"/admin.html",adminPassword:decrypt(t.passwordEncrypted,key)}))})}));
+  // Owner-only, single tenant smoke test; never create a fake payment order.
+  router.post("/test-bot",wrap(async(req,res)=>exclusive(async()=>{
+    ownerOnly(req);
+    const s=await settings();
+    if(s.enabled||process.env.MAKER_CREATION_ENABLED==="true")fail("Test provisioning is only available while paid creation is disabled.",409);
+    if(req.body.confirm!==true)fail("Confirm that you own the new test bot.");
+    const token=typeof req.body.token==="string"?req.body.token.trim():"";
+    if(!tokenPattern.test(token)||token.split(":")[0]===config.BOT_TOKEN.split(":")[0]||token.split(":")[0]===makerToken.split(":")[0])fail("Use a new test bot token.");
+    const me=await telegram(token,"getMe"),id=String(me.id);
+    if(!me.is_bot||!me.username||id!==token.split(":")[0]||String(me.username).toLowerCase()==="rolexautopaymakerbot")fail("Use a new test bot token.");
+    const testOrder="test:"+id,desired=origin+"/bots/"+id+"/api/webhook";
+    let t=await Tenant.findById(id);
+    if(t&&(t.owner!==req.owner||t.orderId!==testOrder||!["provisioning","active"].includes(t.status)))fail("This bot already has a hosting record.",409);
+    if(t?.status==="active")return res.json({success:true,botId:id,username:t.username,test:true});
+    if(t&&decrypt(t.tokenEncrypted,key)!==token)fail("Retry with the original test token.",409);
+    const hook=await telegram(token,"getWebhookInfo");
+    if(hook.url&&(!t||hook.url!==desired))fail("This bot already has a webhook. Use a new bot.",409);
+    if(!t){
+      if(await Tenant.exists({owner:req.owner,orderId:/^test:/,status:{$ne:"archived"}}))fail("Only one test bot may be hosted at a time.",409);
+      if(await Order.exists({botId:id,status:{$in:["pending","review","provisioning"]}}))fail("An order already exists for this bot.",409);
+      const used=await Tenant.countDocuments({status:{$ne:"archived"}}),reserved=await Order.countDocuments({status:{$in:["pending","review"]}});
+      if(used+reserved>=maxTenants)fail("No hosting slots available.",409);
+      t=await Tenant.create({_id:id,owner:req.owner,name:String(me.first_name||me.username).slice(0,128),username:me.username,tokenEncrypted:encrypt(token,key),passwordEncrypted:encrypt(crypto.randomBytes(18).toString("hex"),key),webhookEncrypted:encrypt(crypto.randomBytes(32).toString("hex"),key),orderId:testOrder,status:"provisioning"});
+    }
+    await startWorker(t);
+    const result=await telegram(token,"setWebhook",{url:desired,secret_token:decrypt(t.webhookEncrypted,key),allowed_updates:["message","callback_query","chat_join_request"]});
+    if(result!==true)fail("Webhook registration failed; retry the same test bot.",502);
+    await Tenant.updateOne({_id:id,status:"provisioning"},{$set:{status:"active"}});
+    res.json({success:true,botId:id,username:me.username,test:true});
+  })));
   router.post("/orders",wrap(async(req,res)=>exclusive(async()=>{
     const s=await settings();if(!s.enabled||!s.pricePaise||!checkoutReady(s))fail("Paid bot creation is disabled or checkout is not configured.",503);
     const token=typeof req.body.token==="string"?req.body.token.trim():"";if(!tokenPattern.test(token)||token.split(":")[0]===makerToken.split(":")[0]||token.split(":")[0]===config.BOT_TOKEN.split(":")[0])fail("Provide a new customer BotFather token.");
