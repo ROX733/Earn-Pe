@@ -789,7 +789,10 @@ for(const method of ["get","post"]){
   app[method]=(route,...handlers)=>handlers.length?original(route,...handlers.map(fn=>typeof fn==="function"&&fn.length<4?function(req,res,next){try{Promise.resolve(fn(req,res,next)).catch(next)}catch(e){next(e)}}:fn)):original(route);
 }
 app.use(cors());
-if(process.env.MAKER_FACTORY_ENABLED==="true"&&process.env.TENANT_WORKER!=="true")require("./maker-factory").mount(app,{connectDB,APP_URL,BOT_TOKEN,ADMIN_TELEGRAM_IDS,MONGO_URI});
+if(process.env.MAKER_FACTORY_ENABLED==="true"&&process.env.TENANT_WORKER!=="true"){
+  try{require("./maker-factory").mount(app,{connectDB,APP_URL,BOT_TOKEN,ADMIN_TELEGRAM_IDS,MONGO_URI});}
+  catch(e){console.error("Maker management startup failed; primary bot remains available:",e.name);}
+}
 app.use(express.json());
 app.get("/health", (_req, res) => res.status(200).json({ status: "ok" }));
 if(process.env.TENANT_WORKER==="true"){
