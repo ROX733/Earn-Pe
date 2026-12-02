@@ -20,6 +20,32 @@ function verifyMaker(raw,token,now=Date.now()){
   if(!user||!Number.isSafeInteger(user.id)||user.id<=0)fail("Invalid Telegram identity.",401);
   return String(user.id);
 }
+function verifyWebsiteLogin(body,token,now=Date.now()){
+  if(!body||typeof body!=="object"||Array.isArray(body))fail("Invalid login.",401);
+  const allowed=new Set(["id","first_name","last_name","username","photo_url","auth_date","hash"]);
+  const entries=Object.entries(body);
+  if(entries.some(([k,v])=>!allowed.has(k)||!["string","number"].includes(typeof v)||String(v).length>2048))fail("Invalid login.",401);
+  const h=String(body.hash||""),id=String(body.id||""),age=now/1000-Number(body.auth_date);
+  if(!/^[a-f0-9]{64}$/i.test(h)||!/^\d{1,20}$/.test(id)||!Number.isFinite(age)||age< -30||age>300)fail("Telegram login expired or invalid.",401);
+  const key=crypto.createHash("sha256").update(token).digest();
+  const check=entries.filter(([k])=>k!=="hash").sort(([a],[b])=>a<b?-1:a>b?1:0).map(([k,v])=>k+"="+v).join("\n");
+  const expected=crypto.createHmac("sha256",key).update(check).digest();
+  if(!crypto.timingSafeEqual(expected,Buffer.from(h,"hex")))fail("Invalid login signature.",401);
+  return id;
+}
+function newWebsiteSession(owner,key,now=Date.now()){
+  const value=Buffer.from(JSON.stringify({owner,exp:now+3600000,nonce:crypto.randomBytes(18).toString("hex")})).toString("base64url");
+  return value+"."+crypto.createHmac("sha256",key).update("maker-website-session:"+value).digest("hex");
+}
+function verifyWebsiteSession(cookie,key,now=Date.now()){
+  const match=String(cookie||"").match(/(?:^|;\s*)maker_session=([A-Za-z0-9_-]+)\.([a-f0-9]{64})(?:;|$)/);
+  if(!match)fail("Sign in with Telegram on the website.",401);
+  const expected=crypto.createHmac("sha256",key).update("maker-website-session:"+match[1]).digest();
+  if(!crypto.timingSafeEqual(expected,Buffer.from(match[2],"hex")))fail("Invalid session.",401);
+  let p;try{p=JSON.parse(Buffer.from(match[1],"base64url").toString("utf8"))}catch{fail("Invalid session.",401)}
+  if(!/^\d{1,20}$/.test(String(p?.owner))||!Number.isFinite(p.exp)||p.exp<=now)fail("Session expired. Sign in again.",401);
+  return String(p.owner);
+}
 function encrypt(value,key){const iv=crypto.randomBytes(12),cipher=crypto.createCipheriv("aes-256-gcm",key,iv);const body=Buffer.concat([cipher.update(value,"utf8"),cipher.final()]);return Buffer.concat([iv,cipher.getAuthTag(),body]).toString("base64")}
 function decrypt(value,key){const b=Buffer.from(value,"base64"),d=crypto.createDecipheriv("aes-256-gcm",key,b.subarray(0,12));d.setAuthTag(b.subarray(12,28));return Buffer.concat([d.update(b.subarray(28)),d.final()]).toString("utf8")}
 async function requestJson(url,body,headers={}){
@@ -75,7 +101,18 @@ function mount(app,config){
   });
   const router=express.Router({caseSensitive:true,strict:true});
   router.use(express.json({limit:"32kb"}));
-  router.use(async(req,res,next)=>{try{req.owner=verifyMaker(req.headers["x-telegram-init-data"],makerToken);req.isOwner=config.ADMIN_TELEGRAM_IDS.includes(req.owner);await ready();res.setHeader("Cache-Control","no-store");next()}catch(e){res.status(e.status||503).json({error:e.status?e.message:"Maker unavailable"})}});
+  router.use((req,res,next)=>{res.setHeader("Cache-Control","no-store");res.setHeader("X-Content-Type-Options","nosniff");if(req.method!=="GET"&&req.headers.origin!==origin)return res.status(403).json({error:"Website origin required"});next()});
+  router.get("/website-config",(_req,res)=>res.json({username:"RolexAutopayMakerBot",websiteOnly:true}));
+  router.post("/login",async(req,res)=>{
+    try{
+      const owner=verifyWebsiteLogin(req.body,makerToken);
+      await ready();
+      res.cookie("maker_session",newWebsiteSession(owner,key),{httpOnly:true,secure:true,sameSite:"strict",path:"/api/maker",maxAge:3600000});
+      res.json({success:true});
+    }catch(e){res.status(e.status||503).json({error:e.status?e.message:"Login temporarily unavailable"})}
+  });
+  router.post("/logout",(_req,res)=>{res.clearCookie("maker_session",{httpOnly:true,secure:true,sameSite:"strict",path:"/api/maker"});res.json({success:true})});
+  router.use(async(req,res,next)=>{try{req.owner=verifyWebsiteSession(req.headers.cookie,key);req.isOwner=config.ADMIN_TELEGRAM_IDS.includes(req.owner);await ready();next()}catch(e){res.status(e.status||503).json({error:e.status?e.message:"Maker unavailable"})}});
   const wrap=fn=>async(req,res)=>{try{await fn(req,res)}catch(e){res.status(e.status||503).json({error:e.status?e.message:"Request could not complete; refresh before retrying"})}};
   const ownerOnly=req=>{if(!req.isOwner)fail("Owner access required.",403)};
   router.get("/settings",wrap(async(req,res)=>{const s=await settings();const count=await Tenant.countDocuments();res.json({enabled:s.enabled,price:s.pricePaise/100,isOwner:req.isOwner,capacity:maxTenants,used:count,reserved:await Order.countDocuments({status:{$in:["pending","review"]}}),automaticApproval:false})}));
@@ -132,4 +169,4 @@ function mount(app,config){
   app.get("/api/maker/status",(_req,res)=>res.setHeader("Cache-Control","no-store").json({available:true}));
   app.use("/api/maker",router);
 }
-module.exports={mount,verifyMaker,paise,encrypt,decrypt};
+module.exports={mount,verifyMaker,verifyWebsiteLogin,newWebsiteSession,verifyWebsiteSession,paise,encrypt,decrypt};
