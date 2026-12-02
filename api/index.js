@@ -58,6 +58,8 @@ const userSchema = new mongoose.Schema(
     lastIp: { type: String, default: "", index: true },
     ipHistory: { type: [String], default: [] },
 
+    deviceVerificationChallenge: { type: Boolean, default: false },
+    deviceVerificationHoldReferral: { type: Boolean, default: false },
     captchaAnswer: { type: Number, default: null },
     captchaExpiresAt: { type: Date, default: null },
     verifiedViaFallbackChannel: { type: Boolean, default: false },
@@ -1069,130 +1071,59 @@ app.get("/api/leaderboard", async (req, res) => {
   });
 });
 
-app.post("/api/verify", async (req, res) => {
-  const { telegramId, passed, fingerprint, canvasFingerprint, webglFingerprint, chatId, messageId } = req.body;
-  const user = await User.findOne({ telegramId });
-  if (!user) return res.status(404).json({ error: "User not found" });
-
-  const ip = getClientIp(req);
-
-  if (user.verified) {
-    if (chatId && messageId) await editToPostVerifyButton(chatId, messageId, telegramId, user);
-    return res.json({ verified: true });
-  }
-
-  // Already banned — never let a banned account re-attempt verification.
-  // (Previously this fell through and re-ran every check on every retry,
-  // which is exactly what let airplane-mode IP-cycling slip through: a
-  // banned user's fingerprint/IP were only ever saved on SUCCESS, so a
-  // repeat attempt had nothing on file to compare against.)
-  if (user.banned) {
-    if (chatId && messageId) {
-      await bot
-        .editMessageText(`⛔ *VERIFICATION FAILED*\n\n${user.banReason || "Verification failed"}\n\nAapko ban kar diya gaya hai.`, {
-          chat_id: chatId,
-          message_id: messageId,
-          parse_mode: "Markdown",
-        })
-        .catch(() => {});
-    }
-    return res.json({ banned: true });
-  }
-
-  // Record this attempt's device signal on the account immediately —
-  // regardless of pass/fail — so every account always has a fingerprint/IP
-  // on file for future duplicate checks to compare against.
-  if (fingerprint) user.deviceFingerprint = fingerprint;
-  if (canvasFingerprint) user.canvasFingerprint = canvasFingerprint;
-  if (webglFingerprint) user.webglFingerprint = webglFingerprint;
-  if (ip) {
-    user.lastIp = ip;
-    if (!user.ipHistory) user.ipHistory = [];
-    if (!user.ipHistory.includes(ip)) user.ipHistory.push(ip);
-  }
-  await user.save();
-
-  const referrer = user.referredBy ? await User.findOne({ telegramId: user.referredBy }) : null;
-  const settings = await Settings.getSettings();
-
-  let banReason = null;
-
-  if (!passed) {
-    banReason = "Verification check failed";
-  } else {
-    if (referrer) {
-      const sameDeviceAsReferrer =
-        (fingerprint && referrer.deviceFingerprint && referrer.deviceFingerprint === fingerprint) ||
-        (canvasFingerprint && referrer.canvasFingerprint && referrer.canvasFingerprint === canvasFingerprint) ||
-        (webglFingerprint && referrer.webglFingerprint && referrer.webglFingerprint === webglFingerprint);
-      const sameIpAsReferrer =
-        (ip && referrer.lastIp && referrer.lastIp === ip) ||
-        (ip && referrer.ipHistory && referrer.ipHistory.includes(ip));
-      if (sameDeviceAsReferrer || sameIpAsReferrer) {
-        banReason = "Same device/network as referrer detected — self-referral is not allowed";
-      }
-    }
-    if (!banReason) {
-      const orConditions = [];
-      if (fingerprint) orConditions.push({ deviceFingerprint: fingerprint });
-      if (canvasFingerprint) orConditions.push({ canvasFingerprint: canvasFingerprint });
-      if (webglFingerprint) orConditions.push({ webglFingerprint: webglFingerprint });
-      if (ip) orConditions.push({ lastIp: ip }, { ipHistory: ip });
-      if (orConditions.length) {
-        // Match against ANY other account that has this fingerprint/IP on file —
-        // verified OR already-banned — since fingerprint/IP are now saved on
-        // every attempt, not just successful ones.
-        const duplicate = await User.findOne({
-          telegramId: { $ne: telegramId },
-          $and: [{ $or: orConditions }, { $or: [{ verified: true }, { banned: true }] }],
-        });
-        if (duplicate) banReason = "Duplicate device/network detected — is device se pehle hi ek account verify ho chuka hai";
-      }
-    }
-  }
-
-  let skipReferralBonus = false;
-
-  // Device Verification Panel: artificial random-fail roll, applied only
-  // when the real checks above found nothing wrong. This is separate from
-  // genuine fraud detection — it's an admin-configured percentage.
-  if (!banReason && settings.deviceVerificationFailPercent > 0 && Math.random() * 100 < settings.deviceVerificationFailPercent) {
-    if (settings.deviceVerificationFailAction === "ban") {
-      banReason = "Device verification failed";
-    } else {
-      skipReferralBonus = true;
-    }
-  }
-
-  if (banReason) {
-    await banUser(telegramId, banReason);
-    if (chatId && messageId) {
-      await bot
-        .editMessageText(`⛔ *VERIFICATION FAILED*\n\n${banReason}\n\nAapko ban kar diya gaya hai.`, {
-          chat_id: chatId,
-          message_id: messageId,
-          parse_mode: "Markdown",
-        })
-        .catch(() => {});
-    }
-    return res.json({ banned: true });
-  }
-
-  await finishVerification(user, settings, !skipReferralBonus);
-
-  if (chatId && messageId) await editToPostVerifyButton(chatId, messageId, telegramId, user);
-
-  res.json({ verified: true });
+// Device signals are advisory: shared IPs, GPU strings and canvas alone are not account identity.
+function deviceSignal(value){return typeof value==="string"&&value.length<=256?value.trim():""}
+async function evaluateDeviceRisk(telegramId,signals){
+  const {fingerprint,canvasFingerprint,webglFingerprint}=signals;
+  if(!fingerprint||!canvasFingerprint)return false;
+  // Require two matching signals on another verified account. Do not count banned or failed attempts as proof.
+  const filter={telegramId:{$ne:telegramId},verified:true,banned:false,deviceFingerprint:fingerprint,canvasFingerprint};
+  if(webglFingerprint)filter.webglFingerprint=webglFingerprint;
+  return !!await User.exists(filter);
+}
+app.post("/api/verify",async(req,res)=>{
+  const {telegramId,passed,chatId,messageId}=req.body;
+  try{
+    const user=await User.findOne({telegramId});
+    if(!user)return res.status(404).json({error:"User not found. Open /start again."});
+    if(user.banned)return res.status(403).json({banned:true,reason:user.banReason||"Account banned by admin"});
+    const settings=await Settings.getSettings();
+    if(!settings.botEnabled)return res.status(403).json({error:"Bot is temporarily disabled"});
+    if(user.verified){if(chatId&&messageId)await editToPostVerifyButton(chatId,messageId,telegramId,user);return res.json({verified:true})}
+    if(settings.verificationMode==="captcha")return res.json({challengeRequired:true,reason:"Complete the security check."});
+    if(settings.verificationMode==="disabled"){await finishVerification(user,settings,true);if(chatId&&messageId)await editToPostVerifyButton(chatId,messageId,telegramId,user);return res.json({verified:true})}
+    const fingerprint=deviceSignal(req.body.fingerprint),canvasFingerprint=deviceSignal(req.body.canvasFingerprint),webglFingerprint=deviceSignal(req.body.webglFingerprint);
+    const duplicate=await evaluateDeviceRisk(telegramId,{fingerprint,canvasFingerprint,webglFingerprint});
+    // A client-side check is not a reliable proof of fraud; use a server-issued challenge rather than a ban.
+    const configuredRoll=!user.deviceVerificationChallenge&&settings.deviceVerificationFailPercent>0&&Math.random()*100<settings.deviceVerificationFailPercent;
+    const holdReferral=!!user.deviceVerificationHoldReferral||duplicate||(configuredRoll&&settings.deviceVerificationFailAction==="no_refer_bonus");
+    const challenge=!!user.deviceVerificationChallenge||passed!==true||!fingerprint||!canvasFingerprint||duplicate||(configuredRoll&&settings.deviceVerificationFailAction==="ban");
+    const patch={deviceVerificationChallenge:challenge,deviceVerificationHoldReferral:holdReferral};
+    if(fingerprint)patch.deviceFingerprint=fingerprint;
+    if(canvasFingerprint)patch.canvasFingerprint=canvasFingerprint;
+    if(webglFingerprint)patch.webglFingerprint=webglFingerprint;
+    // Persist before completion so a retry cannot clear an existing challenge or referral hold.
+    const update={$inc:{__v:1},$set:{}};
+    for(const [k,v] of Object.entries(patch)){if(k==="deviceVerificationChallenge"||k==="deviceVerificationHoldReferral"){if(v)update.$set[k]=true}else update.$set[k]=v}
+    if(!Object.keys(update.$set).length)delete update.$set;
+    const saved=await User.findOneAndUpdate({_id:user._id,verified:false,banned:false},update,{new:true});
+    if(!saved){const current=await User.findById(user._id);if(current?.banned)return res.status(403).json({banned:true,reason:current.banReason||"Account banned"});if(current?.verified)return res.json({verified:true});return res.status(409).json({error:"Please retry verification."})}
+    if(saved.deviceVerificationChallenge)return res.json({challengeRequired:true,reason:"An extra security check is needed. Your account is not banned."});
+    await finishVerification(saved,settings,!saved.deviceVerificationHoldReferral);
+    if(chatId&&messageId)await editToPostVerifyButton(chatId,messageId,telegramId,saved);
+    res.json({verified:true,referralHeld:!!saved.deviceVerificationHoldReferral});
+  }catch(err){console.error("Device verification error:",err.name||"Error");res.status(503).json({error:"Verification temporarily unavailable. Please try again."})}
 });
 
 // Mark verified and credit the referrer in the same database transaction.
 async function finishVerification(user, settings, credit, captcha=false){
   const result=await inTransaction(async session=>{
     const filter={_id:user._id,verified:false,banned:false};
+    if(!captcha)filter.deviceVerificationChallenge={$ne:true};
     if(captcha){filter.captchaAnswer=user.captchaAnswer;filter.captchaExpiresAt={$gt:new Date()};}
     const verified=await User.findOneAndUpdate(filter,{$set:{verified:true,captchaAnswer:null,captchaExpiresAt:null},$inc:{__v:1}},{new:true,session});
     if(!verified){const current=await User.findById(user._id).session(session);if(current?.verified&&!current.banned)return null;throw Error("Verification changed; reopen and retry");}
-    if(SAFE_MODE||!credit||!verified.referredBy||verified.referredBy===verified.telegramId)return null;
+    if(SAFE_MODE||!credit||verified.deviceVerificationHoldReferral||!verified.referredBy||verified.referredBy===verified.telegramId)return null;
     const ref=await User.findOne({telegramId:verified.referredBy,banned:false}).session(session);
     if(!ref)return null;
     const inc={referCount:1,__v:1};
@@ -1246,6 +1177,8 @@ app.post("/api/captcha/generate", async (req, res) => {
   if (user.verified) return res.json({ alreadyVerified: true });
 
   const settings = await Settings.getSettings();
+  if (!settings.botEnabled) return res.status(403).json({error:"Bot is temporarily disabled"});
+  if (settings.verificationMode !== "captcha" && !user.deviceVerificationChallenge) return res.status(403).json({error:"Open device verification from the bot first."});
   const { expression, answer, options } = generateCaptcha();
 
   user.captchaAnswer = answer;
@@ -1262,23 +1195,25 @@ app.post("/api/captcha/submit", async (req, res) => {
   if (user.banned) return res.status(403).json({ error: "You are banned by an admin. Please contact admin." });
   if (user.verified) return res.json({ passed: true, alreadyVerified: true });
 
+  const settings = await Settings.getSettings();
+  if (!settings.botEnabled) return res.status(403).json({error:"Bot is temporarily disabled"});
+  if (settings.verificationMode !== "captcha" && !user.deviceVerificationChallenge) return res.status(403).json({error:"Open device verification from the bot first."});
   const expired = !user.captchaExpiresAt || Date.now() > new Date(user.captchaExpiresAt).getTime();
   const correct = !expired && Number(selectedAnswer) === user.captchaAnswer;
 
   if (correct) {
-    const referrer = user.referredBy ? await User.findOne({ telegramId: user.referredBy }) : null;
-    const settings = await Settings.getSettings();
-    await finishVerification(user, settings, true, true);
+    await finishVerification(user, settings, !user.deviceVerificationHoldReferral, true);
     if (chatId && messageId) await editToPostVerifyButton(chatId, messageId, telegramId, user);
 
-    return res.json({ passed: true });
+    return res.json({ passed: true, referralHeld: !!user.deviceVerificationHoldReferral });
   }
 
-  const settings = await Settings.getSettings();
+  // Consume the challenge on a failed answer; a fresh question is needed for retry.
+  await User.updateOne({_id:user._id,captchaAnswer:user.captchaAnswer,captchaExpiresAt:user.captchaExpiresAt,verified:false},{$set:{captchaAnswer:null,captchaExpiresAt:null},$inc:{__v:1}});
   res.json({
     passed: false,
     reason: expired ? "timeout" : "wrong",
-    fallbackChannel: settings.captchaForceChannel?.chatId ? settings.captchaForceChannel : null,
+    fallbackChannel: settings.verificationMode==="captcha" && !user.deviceVerificationChallenge && settings.captchaForceChannel?.chatId ? settings.captchaForceChannel : null,
   });
 });
 
@@ -1290,6 +1225,7 @@ app.post("/api/captcha/fallback-check", async (req, res) => {
   if (user.verified) return res.json({ joined: true, verified: true });
 
   const settings = await Settings.getSettings();
+  if (!settings.botEnabled || settings.verificationMode !== "captcha" || user.deviceVerificationChallenge) return res.status(403).json({error:"Complete the security check instead."});
   const ch = settings.captchaForceChannel;
   if (!ch?.chatId) return res.status(400).json({ error: "Captcha fallback channel not configured" });
 
