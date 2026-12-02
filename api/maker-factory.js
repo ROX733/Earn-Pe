@@ -59,13 +59,13 @@ async function telegram(token,method,body={}){
   return r.data.result;
 }
 function mount(app,config){
-  const makerToken=process.env.MAKER_BOT_TOKEN||"",famKey=process.env.MAKER_FAMPAY_KEY||"",keyText=process.env.MAKER_ENCRYPTION_KEY||"";
+  const makerToken=process.env.MAKER_BOT_TOKEN||"",famKey=process.env.MAKER_FAMPAY_KEY||"",keyText=process.env.MAKER_ENCRYPTION_KEY||"",managementKey=process.env.MAKER_MANAGEMENT_KEY||"";
   const maxTenants=Number(process.env.MAKER_MAX_BOTS||"2");
-  if(!tokenPattern.test(makerToken)||!famKey||!/^[a-f0-9]{64}$/i.test(keyText)||!Number.isInteger(maxTenants)||maxTenants<1||maxTenants>5)throw new Error("Maker factory configuration incomplete");
+  if(!/^[a-f0-9]{64}$/i.test(keyText)||!/^[a-f0-9]{64}$/i.test(managementKey)||!Number.isInteger(maxTenants)||maxTenants<1||maxTenants>5)throw new Error("Maker factory configuration incomplete");
   const key=Buffer.from(keyText,"hex"),origin=new URL(config.APP_URL).origin;
   const db=mongoose.connection.useDb("earnpe_maker_registry",{useCache:true});
   const schema=fields=>new mongoose.Schema(fields,{timestamps:true});
-  const Settings=db.model("MakerSettings",schema({_id:String,enabled:{type:Boolean,default:false},pricePaise:{type:Number,default:0}}));
+  const Settings=db.model("MakerSettings",schema({_id:String,enabled:{type:Boolean,default:false},pricePaise:{type:Number,default:0},merchantKeyEncrypted:String}));
   const Order=db.model("MakerOrder",schema({owner:{type:String,index:true},botId:{type:String,index:true},name:String,username:String,tokenEncrypted:String,pricePaise:Number,providerOrder:{type:String,unique:true,sparse:true},qrUrl:String,status:{type:String,index:true},providerReportedUtr:String,utr:{type:String,unique:true,sparse:true},approvedBy:String,reviewedAt:Date}));
   const Tenant=db.model("MakerTenant",schema({_id:String,owner:{type:String,index:true},name:String,username:String,tokenEncrypted:String,passwordEncrypted:String,webhookEncrypted:String,orderId:{type:String,unique:true},status:{type:String,enum:["provisioning","active","stopped","archived"],default:"provisioning"}}));
   const Broadcast=db.model("MakerBroadcast",schema({botId:{type:String,index:true},owner:String,requestId:String,text:String,buttons:mongoose.Schema.Types.Mixed,status:{type:String,default:"queued"},cursor:mongoose.Schema.Types.ObjectId,sent:{type:Number,default:0},failed:{type:Number,default:0},uncertain:{type:Number,default:0},total:Number,cutoff:Date,lockedAt:Date}));
@@ -75,6 +75,8 @@ function mount(app,config){
   let initialized;
   async function ready(){await config.connectDB();if(!initialized)initialized=Promise.all([Settings.init(),Order.init(),Tenant.init(),Broadcast.init()]).catch(e=>{initialized=null;throw e});await initialized}
   async function settings(){return Settings.findOneAndUpdate({_id:"global"},{$setOnInsert:{enabled:false,pricePaise:0}},{upsert:true,new:true})}
+  async function providerKey(s){const row=s||await settings();const value=row.merchantKeyEncrypted?decrypt(row.merchantKeyEncrypted,key):famKey;if(!value)fail("FamPay merchant key is not configured.",503);return value}
+  function checkoutReady(s){return !!(tokenPattern.test(makerToken)&&(s.merchantKeyEncrypted||famKey))}
   function publicOrder(o){return {id:String(o._id),name:o.name,username:o.username,amount:o.pricePaise/100,qrUrl:o.qrUrl,status:o.status,createdAt:o.createdAt,providerOrder:o.providerOrder,providerReportedUtr:o.providerReportedUtr,expiresAt:new Date(new Date(o.createdAt).getTime()+300000),...(o.status==="paid"?{botId:o.botId}:{})}}
   async function startWorker(tenant){
     const id=String(tenant._id);if(workers.has(id))return workers.get(id).promise;
@@ -104,9 +106,10 @@ function mount(app,config){
   const router=express.Router({caseSensitive:true,strict:true});
   router.use(express.json({limit:"32kb"}));
   router.use((req,res,next)=>{res.setHeader("Cache-Control","no-store");res.setHeader("X-Content-Type-Options","nosniff");if(req.method!=="GET"&&req.headers.origin!==origin)return res.status(403).json({error:"Website origin required"});next()});
-  router.get("/website-config",(_req,res)=>res.json({username:"RolexAutopayMakerBot",websiteOnly:true}));
+  router.get("/website-config",(_req,res)=>tokenPattern.test(makerToken)?res.json({username:"RolexAutopayMakerBot",websiteOnly:true}):res.status(503).json({error:"Website login not configured"}));
   router.post("/login",async(req,res)=>{
     try{
+      if(!tokenPattern.test(makerToken))fail("Website login is disabled.",503);
       const owner=verifyWebsiteLogin(req.body,makerToken);
       await ready();
       res.cookie("maker_session",newWebsiteSession(owner,key),{httpOnly:true,secure:true,sameSite:"strict",path:"/api/maker",maxAge:3600000});
@@ -117,12 +120,12 @@ function mount(app,config){
   router.use(async(req,res,next)=>{try{req.owner=verifyWebsiteSession(req.headers.cookie,key);req.isOwner=config.ADMIN_TELEGRAM_IDS.includes(req.owner);await ready();next()}catch(e){res.status(e.status||503).json({error:e.status?e.message:"Maker unavailable"})}});
   const wrap=fn=>async(req,res)=>{try{await fn(req,res)}catch(e){res.status(e.status||503).json({error:e.status?e.message:"Request could not complete; refresh before retrying"})}};
   const ownerOnly=req=>{if(!req.isOwner)fail("Owner access required.",403)};
-  router.get("/settings",wrap(async(req,res)=>{const s=await settings();const count=await Tenant.countDocuments({status:{$ne:"archived"}});res.json({enabled:s.enabled,price:s.pricePaise/100,isOwner:req.isOwner,capacity:maxTenants,used:count,reserved:await Order.countDocuments({status:{$in:["pending","review"]}}),automaticApproval:false})}));
+  router.get("/settings",wrap(async(req,res)=>{const s=await settings();const count=await Tenant.countDocuments({status:{$ne:"archived"}});res.json({enabled:s.enabled,price:s.pricePaise/100,isOwner:req.isOwner,capacity:maxTenants,used:count,reserved:await Order.countDocuments({status:{$in:["pending","review"]}}),automaticApproval:false,checkoutReady:checkoutReady(s)})}));
   router.post("/settings",wrap(async(req,res)=>{ownerOnly(req);const price=paise(req.body.price);if(price===null||typeof req.body.enabled!=="boolean")fail("Set a positive price and enabled status");await Settings.updateOne({_id:"global"},{$set:{pricePaise:price,enabled:req.body.enabled}},{upsert:true});res.json({success:true})}));
   router.get("/orders",wrap(async(req,res)=>{const filter=req.isOwner&&req.query.admin==="true"?{}:{owner:req.owner};const rows=await Order.find(filter).sort({createdAt:-1}).limit(50).lean();res.json({items:rows.map(publicOrder)})}));
   router.get("/bots",wrap(async(req,res)=>{const rows=await Tenant.find({owner:req.owner,status:"active"}).lean();res.json({items:rows.map(t=>({id:t._id,name:t.name,username:t.username,appUrl:origin+"/bots/"+t._id+"/index.html",adminUrl:origin+"/bots/"+t._id+"/admin.html",adminPassword:decrypt(t.passwordEncrypted,key)}))})}));
   router.post("/orders",wrap(async(req,res)=>exclusive(async()=>{
-    const s=await settings();if(!s.enabled||!s.pricePaise)fail("Paid bot creation is disabled.",503);
+    const s=await settings();if(!s.enabled||!s.pricePaise||!checkoutReady(s))fail("Paid bot creation is disabled or checkout is not configured.",503);
     const token=typeof req.body.token==="string"?req.body.token.trim():"";if(!tokenPattern.test(token)||token.split(":")[0]===makerToken.split(":")[0]||token.split(":")[0]===config.BOT_TOKEN.split(":")[0])fail("Provide a new customer BotFather token.");
     const me=await telegram(token,"getMe");const botId=String(me.id);
     if(!me.is_bot||!me.username||botId!==token.split(":")[0])fail("Invalid bot identity.");
@@ -131,7 +134,7 @@ function mount(app,config){
     const pending=await Order.findOne({botId,status:{$in:["pending","review"]}}).sort({createdAt:-1});
     if(pending){if(pending.owner!==req.owner)fail("A payment order already exists for this bot.",409);return res.json(publicOrder(pending))}
     const used=await Tenant.countDocuments({status:{$ne:"archived"}});const reserved=await Order.countDocuments({status:{$in:["pending","review"]}});if(used+reserved>=maxTenants)fail("Hosting slots reserved or full. Do not pay.",409);
-    const provider=await requestJson(FAM_ORIGIN+"/fam_create",{amount:s.pricePaise/100},{"X-API-Key":famKey});
+    const provider=await requestJson(FAM_ORIGIN+"/fam_create",{amount:s.pricePaise/100},{"X-API-Key":await providerKey(s)});
     const p=provider.data?.data;if(!provider.ok||provider.data?.status!=="success"||!p?.order_id||paise(p.amount)!==s.pricePaise)fail("Payment provider could not create the correct order.",502);
     const qr=new URL(p.qr_url);if(qr.origin!==FAM_ORIGIN||!qr.pathname.startsWith("/qr_codes/"))fail("Unexpected QR URL.",502);
     const o=await Order.create({owner:req.owner,botId,name:String(me.first_name||me.username).slice(0,128),username:me.username,tokenEncrypted:encrypt(token,key),pricePaise:s.pricePaise,providerOrder:String(p.order_id),qrUrl:qr.href,status:"pending"});res.status(201).json(publicOrder(o))
@@ -139,7 +142,7 @@ function mount(app,config){
   router.post("/orders/:id/verify",wrap(async(req,res)=>{
     const o=await Order.findOne({_id:req.params.id,owner:req.owner});if(!o)fail("Order not found.",404);
     if(o.status!=="pending")return res.json(publicOrder(o));
-    const r=await requestJson(FAM_ORIGIN+"/fam_verify",{order_id:o.providerOrder},{"X-API-Key":famKey});
+    const r=await requestJson(FAM_ORIGIN+"/fam_verify",{order_id:o.providerOrder},{"X-API-Key":await providerKey()});
     const d=r.data?.data,utr=String(d?.utr||d?.transaction_id||"");
     if(r.ok&&r.data?.status==="success"&&d?.order_id===o.providerOrder&&paise(d.amount)===o.pricePaise&&/^\d{12}$/.test(utr)){
       // Provider is email-based and cannot by itself establish settlement.
@@ -170,7 +173,6 @@ function mount(app,config){
   })));
   // TBC server-to-server management. User IDs are accepted ONLY from a trusted
   // Maker server using a separate secret; never accept this credential in a browser.
-  const managementKey=process.env.MAKER_MANAGEMENT_KEY||"";
   const management=express.Router({caseSensitive:true,strict:true});
   management.use(express.json({limit:"32kb"}));
   management.use(async(req,res,next)=>{
@@ -228,8 +230,19 @@ function mount(app,config){
     const entry=workers.get(t._id);if(entry?.child)entry.child.kill();workers.delete(t._id);
     res.json({success:true,retainedData:true});
   })));
-  management.get("/settings",wrap(async(req,res)=>{ownerOnly(req);const s=await settings();res.json({price:s.pricePaise/100,enabled:s.enabled,capacity:maxTenants,used:await Tenant.countDocuments({status:{$ne:"archived"}})})}));
-  management.post("/settings",wrap(async(req,res)=>{ownerOnly(req);const price=paise(req.body.price);if(price===null||typeof req.body.enabled!=="boolean")fail("Set a positive price and enabled status");await Settings.updateOne({_id:"global"},{$set:{pricePaise:price,enabled:req.body.enabled}},{upsert:true});res.json({success:true})}));
+  management.get("/settings",wrap(async(req,res)=>{ownerOnly(req);const s=await settings();res.json({price:s.pricePaise/100,enabled:s.enabled,merchantConfigured:!!(s.merchantKeyEncrypted||famKey),checkoutReady:checkoutReady(s),capacity:maxTenants,used:await Tenant.countDocuments({status:{$ne:"archived"}})})}));
+  management.post("/settings",wrap(async(req,res)=>{
+    ownerOnly(req);const price=paise(req.body.price);if(price===null||typeof req.body.enabled!=="boolean")fail("Set a positive price and enabled status");
+    const current=await settings(),patch={pricePaise:price,enabled:req.body.enabled};
+    if(req.body.merchantKey!==undefined){
+      const value=typeof req.body.merchantKey==="string"?req.body.merchantKey.trim():"";
+      if(value.length<8||value.length>256||/\s/.test(value))fail("Invalid FamPay key format.");
+      // No test order or query-string exposure. The first real checkout validates the key.
+      patch.merchantKeyEncrypted=encrypt(value,key);
+    }
+    if(patch.enabled&&!checkoutReady({...current.toObject(),...patch}))fail("Configure independent checkout login and merchant key before enabling.",409);
+    await Settings.updateOne({_id:"global"},{$set:patch},{upsert:true});res.json({success:true});
+  }));
   management.post("/bots/:id/control",wrap(async(req,res)=>exclusive(async()=>{
     const t=await managed(req);const action=req.body.action;
     if(!["start","stop","restart"].includes(action))fail("Unknown control action");
