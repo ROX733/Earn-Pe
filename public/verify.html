@@ -247,28 +247,10 @@ function setStatusPill(text, mode) {
 }
 
 function runChecks() {
-  const hasTelegramContext = !!tgUser || !!telegramId;
-  const isHeadless = navigator.webdriver === true;
-
-  // Headless/automation frameworks commonly leave these tells even when
-  // navigator.webdriver is patched out.
-  const noPlugins = navigator.plugins && navigator.plugins.length === 0;
-  const noLanguages = !navigator.languages || navigator.languages.length === 0;
-  const suspiciousUA = /HeadlessChrome|PhantomJS|Puppeteer|Selenium/i.test(navigator.userAgent || "");
-  const hasNormalUA = navigator.userAgent && navigator.userAgent.length > 10;
-
-  // A real phone reports touch points; a real desktop reports a mouse.
-  // Neither existing is a strong "this isn't a real browsing context" signal.
-  const hasTouchOrPointer = navigator.maxTouchPoints > 0 || matchMedia("(pointer:fine)").matches;
-
-  // window dimensions of 0 or a screen that doesn't match the viewport at all
-  // is typical of scripted/headless browser contexts.
-  const hasRealViewport = window.innerWidth > 50 && window.innerHeight > 50;
-
-  return (
-    hasTelegramContext && !isHeadless && !suspiciousUA && hasNormalUA &&
-    !noPlugins && !noLanguages && hasTouchOrPointer && hasRealViewport
-  );
+  // Mobile Telegram WebViews may legitimately have no plugins, limited
+  // language information, or restricted canvas/GPU support.
+  return !!(tgUser && tg?.initData && navigator.webdriver !== true &&
+    !/HeadlessChrome|PhantomJS|Puppeteer|Selenium/i.test(navigator.userAgent || ""));
 }
 
 // Canvas fingerprint — driven by the actual GPU/font-rendering stack, so it
@@ -347,70 +329,46 @@ function launchConfetti() {
   }
 }
 
-async function verify() {
-  setStatusPill("SCANNING", null);
-  document.getElementById("progressFill").style.width = "15%";
-  await new Promise(r => setTimeout(r, 500));
-  const fingerprint = await buildFingerprint();
-  const canvasRaw = buildCanvasFingerprint();
-  const canvasFingerprint = canvasRaw ? await sha256(canvasRaw) : "";
-  const webglFingerprint = buildWebglFingerprint();
 
-  document.getElementById("progressFill").style.width = "40%";
-  await new Promise(r => setTimeout(r, 500));
-
-  document.getElementById("progressFill").style.width = "65%";
-  const passed = runChecks();
-  await new Promise(r => setTimeout(r, 500));
-
-  document.getElementById("progressFill").style.width = "88%";
-  await new Promise(r => setTimeout(r, 450));
-
-  document.getElementById("progressFill").style.width = "100%";
-  await new Promise(r => setTimeout(r, 350));
-
-  const res = await fetch("/api/verify", {
-    method: "POST", headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ initData: tg?.initData || "", telegramId, passed, fingerprint, canvasFingerprint, webglFingerprint, chatId, messageId }),
-  });
-  const data = await res.json();
-
-  document.getElementById("scanState").style.display = "none";
-  const resultState = document.getElementById("resultState");
-  resultState.style.display = "block";
-  resultState.classList.add("fade");
-
-  if (data.verified) {
-    setStatusPill("VERIFIED", "ok");
-    resultState.innerHTML = `
-      <div class="status-icon ok">
-        <svg viewBox="0 0 24 24" fill="none" stroke="#22c55e" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
-          <polyline points="20 6 9 17 4 12"></polyline>
-        </svg>
-      </div>
-      <h2 class="ok">Verified!</h2>
-      <p class="sub">Aap verify ho gaye! Bot me wapas jaake Mini App open karo.</p>
-    `;
-    launchConfetti();
-    setTimeout(() => tg?.close?.(), 2000);
-  } else {
-    setStatusPill("FAILED", "fail");
-    resultState.innerHTML = `
-      <div class="status-icon fail">
-        <svg viewBox="0 0 24 24" fill="none" stroke="#ef4444" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
-          <path d="M12 9v4"></path>
-          <path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"></path>
-          <path d="M12 17h.01"></path>
-        </svg>
-      </div>
-      <h2 class="fail">Verification Failed</h2>
-      <p class="sub">Suspicious activity detect hui.</p>
-      <div class="ban-btn">⛔ Banned — Contact Admin</div>
-    `;
-  }
+let busy=false,challengeTimer=null,challengeEpoch=0,challengePending=false;
+const resultState=document.getElementById("resultState"),scanState=document.getElementById("scanState");
+function node(tag,cls,text){const el=document.createElement(tag);if(cls)el.className=cls;if(text!==undefined)el.textContent=text;return el}
+function action(label,fn){const b=node("button","verify-action",label);b.type="button";b.onclick=fn;return b}
+function showResult(status,heading,message,mode){clearInterval(challengeTimer);scanState.style.display="none";resultState.style.display="block";resultState.replaceChildren();setStatusPill(status,mode);const icon=node("div","status-icon "+(mode||"retry"));icon.innerHTML=mode==="ok"?'<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="m5 12 4 4L19 6"/></svg>':'<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3 4 6v6c0 5 3 8 8 10 5-2 8-5 8-10V6z"/><path d="M12 8v4m0 4h.01"/></svg>';resultState.append(icon,node("h2",mode||"",heading),node("p","sub",message));}
+async function request(path,payload={}){
+  const controller=new AbortController();const timeout=setTimeout(()=>controller.abort(),25000);
+  try{const res=await fetch(path,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({initData:tg?.initData||"",telegramId,chatId,messageId,...payload}),signal:controller.signal});const data=await res.json();if(data.banned===true)return data;if(!res.ok)throw Error(data.error||"Request failed. Try again.");return data}finally{clearTimeout(timeout)}
 }
-
+function showSuccess(){challengePending=false;showResult("VERIFIED","Verified!","Verification complete. Bot mein wapas jaake Mini App open karo.","ok");launchConfetti();setTimeout(()=>tg?.close?.(),1800)}
+function showBan(reason){challengePending=false;showResult("BANNED","Account banned",reason||"Please contact the bot admin.","fail");resultState.append(action("Close",()=>tg?.close?.()))}
+function showRetry(message,retry=verify){showResult("RETRY","Try again",message,null);resultState.append(action("Retry verification",retry),action("Back to bot",()=>tg?.close?.()))}
+async function openChallenge(){
+  if(busy)return;busy=true;challengePending=true;const epoch=++challengeEpoch;showResult("CHECK","Extra security check","Complete one quick question. Your account is not banned.",null);
+  resultState.append(node("p","sub","Loading question…"));
+  try{const data=await request("/api/captcha/generate");if(epoch!==challengeEpoch)return;if(data.banned)return showBan(data.reason);if(data.alreadyVerified)return showSuccess();if(!Array.isArray(data.options)||typeof data.expression!=="string")throw Error("Question unavailable.");showResult("CHECK","Security check","Solve this question to continue.",null);const timer=node("p","challenge-count","");let remaining=Math.max(1,Number(data.timeSeconds)||15);timer.textContent=remaining+"s remaining";const expr=node("div","challenge-expression",data.expression),choices=node("div","challenge-grid");resultState.append(timer,expr,choices);
+    for(const val of data.options){const b=action(String(val),async()=>{if(busy||epoch!==challengeEpoch)return;busy=true;clearInterval(challengeTimer);for(const btn of choices.children)btn.disabled=true;try{const out=await request("/api/captcha/submit",{selectedAnswer:val});if(epoch!==challengeEpoch)return;if(out.banned)return showBan(out.reason);if(out.passed)return showSuccess();showRetry(out.reason==="timeout"?"Time finished. Load a new question.":"Answer incorrect. Try a new question.",openChallenge)}catch(e){showRetry(e.name==="AbortError"?"Connection timed out. Try again.":e.message,openChallenge)}finally{busy=false}});choices.append(b)}
+    challengeTimer=setInterval(()=>{remaining--;timer.textContent=Math.max(0,remaining)+"s remaining";if(remaining<=0){clearInterval(challengeTimer);++challengeEpoch;showRetry("Time finished. Load a new question.",openChallenge)}},1000);
+  }catch(e){showRetry(e.name==="AbortError"?"Connection timed out. Try again.":e.message,openChallenge)}finally{busy=false}
+}
+async function verify(){
+  if(busy)return;
+  if(challengePending)return openChallenge();
+  if(!telegramId||!tg?.initData){showRetry("Open verification directly from Telegram using /start.");return}
+  busy=true;clearInterval(challengeTimer);scanState.style.display="block";resultState.style.display="none";setStatusPill("SCANNING",null);
+  const progress=document.getElementById("progressFill");
+  try{
+    progress.style.width="15%";const fingerprint=await buildFingerprint();const raw=buildCanvasFingerprint();const canvasFingerprint=raw?await sha256(raw):"";const webglFingerprint=buildWebglFingerprint();progress.style.width="65%";
+    const data=await request("/api/verify",{passed:runChecks(),fingerprint,canvasFingerprint,webglFingerprint});
+    progress.style.width="100%";
+    if(data.banned===true){showBan(data.reason);return}
+    if(data.verified===true){showSuccess();return}
+    if(data.challengeRequired===true){busy=false;await openChallenge();return}
+    showRetry(data.error||"Verification could not finish. Please retry.");
+  }catch(e){showRetry(e.name==="AbortError"?"Connection timed out. Try again.":e.message||"Temporary verification problem. Try again.")}finally{busy=false}
+}
 verify();
 </script>
-</body>
+<style>
+.status-icon.retry{background:#dbeafe;color:#2563eb;box-shadow:0 8px 24px #2563eb18}.status-icon.ok{color:#15803d}.status-icon.fail{color:#b91c1c}.verify-action{display:block;width:100%;border:0;border-radius:14px;background:#2563eb;color:white;min-height:48px;padding:12px 14px;font-size:14px;font-weight:700;margin:12px 0 0;cursor:pointer}.verify-action+ .verify-action{background:#eff6ff;color:#2563eb}.verify-action:disabled{opacity:.5}.challenge-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;margin-top:10px}.challenge-grid .verify-action{background:#eff6ff;color:#1d4ed8;border:1px solid #c7dcff;margin:0}.challenge-expression{font-size:23px;font-weight:800;color:#17243b;word-break:break-word;line-height:1.5;margin:12px 0}.challenge-count{font-size:13px;color:#2563eb;font-weight:700;margin:12px 0}#resultState .sub{overflow-wrap:anywhere}button.verify-action:active{transform:scale(.97)}
+</style></body>
 </html>
