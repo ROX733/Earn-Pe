@@ -1305,10 +1305,17 @@ function bonusCents(value){
   const cents=Math.round(Number(str)*100);
   return Number.isSafeInteger(cents)&&cents>=1&&cents<=10000000?cents:null;
 }
+function bonusWholeRupees(value){
+  if(typeof value!=="number"&&typeof value!=="string")return null;
+  const raw=String(value).trim();
+  if(!/^\d+$/.test(raw))return null;
+  const amount=Number(raw);
+  return Number.isSafeInteger(amount)&&amount>=1&&amount<=100000?amount:null;
+}
 function welcomeBonusConfig(settings){
   const type=settings.welcomeBonusType;
-  const fixed=bonusCents(settings.welcomeBonusFixed),min=bonusCents(settings.welcomeBonusScratchMin),max=bonusCents(settings.welcomeBonusScratchMax);
-  const diceMin=bonusCents(settings.welcomeBonusDiceMin),diceMax=bonusCents(settings.welcomeBonusDiceMax);
+  const fixed=bonusCents(settings.welcomeBonusFixed),min=bonusWholeRupees(settings.welcomeBonusScratchMin),max=bonusWholeRupees(settings.welcomeBonusScratchMax);
+  const diceMin=bonusWholeRupees(settings.welcomeBonusDiceMin),diceMax=bonusWholeRupees(settings.welcomeBonusDiceMax);
   if(type==="fixed"&&fixed!==null)return {type,fixed};
   if(type==="scratch"&&min!==null&&max!==null&&min<=max)return {type,min,max};
   if(type==="dice"&&diceMin!==null&&diceMax!==null&&diceMin<diceMax)return {type,min:diceMin,max:diceMax};
@@ -1316,9 +1323,9 @@ function welcomeBonusConfig(settings){
 }
 function drawWelcomeBonus(config,randomInt=require("node:crypto").randomInt){
   if(config.type==="fixed")return {type:"fixed",amount:config.fixed/100};
-  if(config.type==="scratch")return {type:"scratch",amount:randomInt(config.min,config.max+1)/100};
+  if(config.type==="scratch")return {type:"scratch",amount:randomInt(config.min,config.max+1)};
   const face=randomInt(1,7);
-  return {type:"dice",amount:randomInt(config.min,config.max+1)/100,diceFace:face};
+  return {type:"dice",amount:randomInt(config.min,config.max+1),diceFace:face};
 }
 app.post("/api/claim-bonus",async(req,res)=>{
   const {telegramId}=req.body;
@@ -1331,7 +1338,7 @@ app.post("/api/claim-bonus",async(req,res)=>{
   }
   if(!settings.welcomeBonusEnabled)return res.status(403).json({error:"Welcome bonus is disabled."});
   const config=welcomeBonusConfig(settings);
-  if(!config)return res.status(503).json({error:"Welcome bonus configuration unavailable."});
+  if(!config)return res.status(503).json({error:"Welcome bonus configuration unavailable. Admin must save valid reward amounts."});
   if(req.body.type!==config.type)return res.status(409).json({error:"Bonus type changed. Refresh and try again."});
   const reward={...drawWelcomeBonus(config),claimedAt:new Date()};
   const filter={_id:user._id,banned:false,claimedBonus:{$ne:true}};
@@ -2042,12 +2049,12 @@ app.post("/api/admin/welcome-bonus",checkAdmin,async(req,res)=>{
   if(type==="fixed"){
     const n=bonusCents(fixed);if(n===null)return res.status(400).json({error:"Enter a fixed bonus from ₹0.01 to ₹1,00,000."});patch.welcomeBonusFixed=n/100;
   }else if(type==="scratch"){
-    const min=bonusCents(scratchMin),max=bonusCents(scratchMax);
-    if(min===null||max===null||min>max)return res.status(400).json({error:"Enter valid minimum and maximum rewards (max ≥ min)."});patch.welcomeBonusScratchMin=min/100;patch.welcomeBonusScratchMax=max/100;
+    const min=bonusWholeRupees(scratchMin),max=bonusWholeRupees(scratchMax);
+    if(min===null||max===null||min>max)return res.status(400).json({error:"Enter whole rupee scratch rewards, from ₹1 to ₹1,00,000 (max ≥ min)."});patch.welcomeBonusScratchMin=min;patch.welcomeBonusScratchMax=max;
   }else{
-    const min=bonusCents(diceMin),max=bonusCents(diceMax);
-    if(min===null||max===null||min>=max)return res.status(400).json({error:"Enter valid positive dice rewards with maximum greater than minimum."});
-    patch.welcomeBonusDiceMin=min/100;patch.welcomeBonusDiceMax=max/100;
+    const min=bonusWholeRupees(diceMin),max=bonusWholeRupees(diceMax);
+    if(min===null||max===null||min>=max)return res.status(400).json({error:"Enter whole rupee dice rewards, from ₹1 to ₹1,00,000 (max > min)."});
+    patch.welcomeBonusDiceMin=min;patch.welcomeBonusDiceMax=max;
   }
   const updated=await Settings.findByIdAndUpdate(settings._id,{$set:patch},{new:true,runValidators:true});
   if(!updated)return res.status(409).json({error:"Settings changed. Refresh and retry."});
