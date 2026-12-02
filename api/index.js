@@ -291,6 +291,12 @@ const userActivitySchema=new mongoose.Schema({
 userActivitySchema.index({telegramId:1,createdAt:-1,_id:-1});
 userActivitySchema.index({telegramId:1,type:1,reference:1});
 const UserActivity=mongoose.models.UserActivity||mongoose.model("UserActivity",userActivitySchema);
+async function updateActivityUser(session,user,fields){
+  const version=user.__v;
+  const filter={_id:user._id,...(version===undefined?{__v:{$exists:false}}:{__v:version})};
+  const result=await User.updateOne(filter,{$set:fields,$inc:{__v:1}},{session,runValidators:true});
+  if(!result.matchedCount){const err=new Error("Account changed; refresh and retry");err.name="VersionError";throw err}
+}
 async function writeUserActivity(session,telegramId,type,title,fields={}){
   await UserActivity.create([{telegramId:String(telegramId),type,title,...fields}],{session});
 }
@@ -1336,7 +1342,7 @@ app.post("/api/checkin", async (req, res) => {
   user.checkinStreak = user.lastCheckinDate === yesterday ? user.checkinStreak + 1 : 1;
   user.lastCheckinDate = t;
   user.balance += settings.dailyCheckinAmount;
-  await inTransaction(async session=>{await user.save({session});await writeUserActivity(session,telegramId,"daily_checkin","Daily check-in",{amount:settings.dailyCheckinAmount,balance:user.balance,status:"credited"});});
+  await inTransaction(async session=>{await updateActivityUser(session,user,{balance:user.balance,lastCheckinDate:user.lastCheckinDate,checkinStreak:user.checkinStreak});await writeUserActivity(session,telegramId,"daily_checkin","Daily check-in",{amount:settings.dailyCheckinAmount,balance:user.balance,status:"credited"});});
 
   await sendAlert(telegramId, `🎯 *Daily Check-in!*\n\n+₹${settings.dailyCheckinAmount}\n🔥 Streak: ${user.checkinStreak} din\n💰 Balance: ₹${user.balance}`);
 
@@ -1417,7 +1423,7 @@ app.post("/api/spin/wheel", async (req, res) => {
 
   user.spinChances -= 1;
   user.balance += reward;
-  await inTransaction(async session=>{await user.save({session});await writeUserActivity(session,telegramId,"spin","Spin wheel reward",{amount:reward,balance:user.balance,status:"credited"});});
+  await inTransaction(async session=>{await updateActivityUser(session,user,{balance:user.balance,spinChances:user.spinChances});await writeUserActivity(session,telegramId,"spin","Spin wheel reward",{amount:reward,balance:user.balance,status:"credited"});});
 
   await sendAlert(telegramId, `🎡 *Spin Wheel Win!*\n\n+₹${reward}\n💰 Balance: ₹${user.balance}`);
 
@@ -1478,7 +1484,7 @@ app.post("/api/scratchcard/claim", async (req, res) => {
 
   user.pendingScratchCards -= 1;
   user.balance += reward;
-  await inTransaction(async session=>{await user.save({session});await writeUserActivity(session,telegramId,"scratch","Referral scratch reward",{amount:reward,balance:user.balance,status:"credited"});});
+  await inTransaction(async session=>{await updateActivityUser(session,user,{balance:user.balance,pendingScratchCards:user.pendingScratchCards});await writeUserActivity(session,telegramId,"scratch","Referral scratch reward",{amount:reward,balance:user.balance,status:"credited"});});
 
   await sendAlert(telegramId, `🎟️ *Scratch Card Opened!*\n\n+₹${reward} credited\n💰 Balance: ₹${user.balance}`);
 
@@ -1977,8 +1983,14 @@ app.post("/api/admin/scratchcard", checkAdmin, async (req, res) => {
 
 // ⚠️ Sets EVERY user's balance to 0. Cannot be undone.
 app.post("/api/admin/reset-all-balance", checkAdmin, async (req, res) => {
-  const result = await User.updateMany({}, { $set: { balance: 0 } });
-  res.json({ success: true, modifiedCount: result.modifiedCount });
+  const modifiedCount=await inTransaction(async session=>{
+    const cursor=User.find({balance:{$ne:0}}).select("telegramId balance").session(session).cursor();
+    let count=0,batch=[];
+    async function flush(){if(!batch.length)return;const items=batch;batch=[];await UserActivity.insertMany(items.map(u=>({telegramId:u.telegramId,type:"admin_debit",title:"Admin balance reset",amount:-u.balance,balance:0,status:"completed"})),{session});const result=await User.updateMany({_id:{$in:items.map(u=>u._id)}},{$set:{balance:0},$inc:{__v:1}},{session});count+=result.modifiedCount;}
+    try{for await(const user of cursor){batch.push(user);if(batch.length>=200)await flush()}await flush()}finally{await cursor.close()}
+    return count;
+  });
+  res.json({success:true,modifiedCount});
 });
 
 app.post("/api/admin/gateways/add", checkAdmin, async (req, res) => {
@@ -2232,7 +2244,7 @@ app.post("/api/admin/balance/add", checkAdmin, async (req, res) => {
   const previousBalance=user.balance;
   user.balance += Number(amount);
   const actualAmount=user.balance-previousBalance;
-  await inTransaction(async session=>{await user.save({session});await writeUserActivity(session,telegramId,"admin_credit","Admin balance added",{amount:actualAmount,balance:user.balance,status:"completed"});});
+  await inTransaction(async session=>{await updateActivityUser(session,user,{balance:user.balance});await writeUserActivity(session,telegramId,"admin_credit","Admin balance added",{amount:actualAmount,balance:user.balance,status:"completed"});});
   await sendAlert(telegramId, `💰 *Balance Added*\n\n+₹${amount} admin ne add kiya.\nNew Balance: ₹${user.balance}`);
   res.json({ success: true, balance: user.balance, actualAmount });
 });
@@ -2246,7 +2258,7 @@ app.post("/api/admin/balance/deduct", checkAdmin, async (req, res) => {
   const previousBalance=user.balance;
   user.balance = Math.max(0, user.balance - Number(amount));
   const actualAmount=user.balance-previousBalance;
-  await inTransaction(async session=>{await user.save({session});await writeUserActivity(session,telegramId,"admin_debit","Admin balance deducted",{amount:actualAmount,balance:user.balance,status:"completed"});});
+  await inTransaction(async session=>{await updateActivityUser(session,user,{balance:user.balance});await writeUserActivity(session,telegramId,"admin_debit","Admin balance deducted",{amount:actualAmount,balance:user.balance,status:"completed"});});
   await sendAlert(telegramId, `💸 *Balance Deducted*\n\n-₹${amount} admin ne deduct kiya.\nNew Balance: ₹${user.balance}`);
   res.json({ success: true, balance: user.balance, actualAmount });
 });
@@ -2259,7 +2271,7 @@ app.post("/api/admin/ban", checkAdmin, async (req, res) => {
   if (!user) return res.status(404).json({ error: "User not found" });
   user.banned = true;
   user.banReason = "Banned by admin";
-  await inTransaction(async session=>{await user.save({session});await writeUserActivity(session,user.telegramId,"ban","Account restricted by admin",{status:"completed"});});
+  await inTransaction(async session=>{await updateActivityUser(session,user,{banned:user.banned,banReason:user.banReason});await writeUserActivity(session,user.telegramId,"ban","Account restricted by admin",{status:"completed"});});
   res.json({ success: true, telegramId: user.telegramId });
 });
 
@@ -2383,7 +2395,7 @@ app.post("/api/admin/users/unban", checkAdmin, async (req, res) => {
   if (!user) return res.status(404).json({ error: "Not found" });
   user.banned = false;
   user.banReason = "";
-  await inTransaction(async session=>{await user.save({session});await writeUserActivity(session,user.telegramId,"unban","Account restriction removed",{status:"completed"});});
+  await inTransaction(async session=>{await updateActivityUser(session,user,{banned:user.banned,banReason:user.banReason});await writeUserActivity(session,user.telegramId,"unban","Account restriction removed",{status:"completed"});});
   res.json({ success: true });
 });
 
