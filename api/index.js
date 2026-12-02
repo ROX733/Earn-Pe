@@ -38,6 +38,7 @@ const userSchema = new mongoose.Schema(
 
     // Claim Bonus form — filled once, right after verification succeeds
     claimedBonus: { type: Boolean, default: false },
+    welcomeBonusClaim: { type: new mongoose.Schema({type:{type:String,enum:["fixed","scratch","dice"]},amount:Number,diceFace:Number,claimedAt:Date},{_id:false}), default: undefined },
     realName: { type: String, default: "" },
     realNumber: { type: String, default: "" },
     upiId: { type: String, default: "" },
@@ -174,6 +175,14 @@ const settingsSchema = new mongoose.Schema({
     name: { type: String, default: "" },
     url: { type: String, default: "" },
   },
+
+  // Optional one-time welcome bonus, disabled until explicitly configured by admin.
+  welcomeBonusEnabled: { type: Boolean, default: false },
+  welcomeBonusType: { type: String, enum: ["fixed","scratch","dice"], default: "fixed" },
+  welcomeBonusFixed: { type: Number, default: 1 },
+  welcomeBonusScratchMin: { type: Number, default: 1 },
+  welcomeBonusScratchMax: { type: Number, default: 5 },
+  welcomeBonusDiceRewards: { type: [Number], default: [1,2,3,4,5,6] },
 
   // Daily check-in bonus
   dailyCheckinEnabled: { type: Boolean, default: true },
@@ -793,7 +802,7 @@ app.use(async (req, res, next) => {
   }
 });
 
-const financialActions=new Set(["/api/checkin","/api/spin/wheel","/api/giftcode/claim","/api/scratchcard/claim","/api/withdraw","/api/withdraw/upi","/api/giftcard/redeem"]);
+const financialActions=new Set(["/api/claim-bonus","/api/checkin","/api/spin/wheel","/api/giftcode/claim","/api/scratchcard/claim","/api/withdraw","/api/withdraw/upi","/api/giftcard/redeem"]);
 app.use(async(req,res,next)=>{
   if(req.method!=="POST"||!financialActions.has(req.path))return next();
   try{
@@ -952,6 +961,7 @@ app.get("/api/user/:telegramId", async (req, res) => {
     pendingChannels,
 
     claimedBonus: user.claimedBonus,
+    welcomeBonus: { enabled: settings.welcomeBonusEnabled === true, type: settings.welcomeBonusType, fixed: settings.welcomeBonusFixed, scratchMin: settings.welcomeBonusScratchMin, scratchMax: settings.welcomeBonusScratchMax, diceRewards: settings.welcomeBonusDiceRewards, claim: user.welcomeBonusClaim || null },
     realName: user.realName,
     username: user.username,
     firstName: user.firstName,
@@ -1287,9 +1297,51 @@ app.post("/api/checkin", async (req, res) => {
 
 // ---------- CLAIM BONUS (one-time, right after verification) ----------
 
-app.post("/api/claim-bonus", async (req,res)=>{
-  return res.status(410).json({error:"Welcome form retired. Open the main Mini App from /start."});
-
+function bonusCents(value){
+  if(typeof value!=="number"&&typeof value!=="string")return null;
+  const str=String(value).trim();
+  if(!/^\d+(?:\.\d{1,2})?$/.test(str))return null;
+  const cents=Math.round(Number(str)*100);
+  return Number.isSafeInteger(cents)&&cents>=1&&cents<=10000000?cents:null;
+}
+function welcomeBonusConfig(settings){
+  const type=settings.welcomeBonusType;
+  const fixed=bonusCents(settings.welcomeBonusFixed),min=bonusCents(settings.welcomeBonusScratchMin),max=bonusCents(settings.welcomeBonusScratchMax);
+  const dice=Array.from(settings.welcomeBonusDiceRewards||[],bonusCents);
+  if(type==="fixed"&&fixed!==null)return {type,fixed};
+  if(type==="scratch"&&min!==null&&max!==null&&min<=max)return {type,min,max};
+  if(type==="dice"&&dice.length===6&&dice.every(n=>n!==null))return {type,dice};
+  return null;
+}
+function drawWelcomeBonus(config,randomInt=require("node:crypto").randomInt){
+  if(config.type==="fixed")return {type:"fixed",amount:config.fixed/100};
+  if(config.type==="scratch")return {type:"scratch",amount:randomInt(config.min,config.max+1)/100};
+  const face=randomInt(1,7);
+  return {type:"dice",amount:config.dice[face-1]/100,diceFace:face};
+}
+app.post("/api/claim-bonus",async(req,res)=>{
+  const {telegramId}=req.body;
+  const settings=await Settings.getSettings();
+  const user=await User.findOne({telegramId});
+  if(!user||user.banned||!settings.botEnabled||(!user.verified&&settings.verificationMode!=="disabled"))return res.status(403).json({error:"Verification required or access restricted."});
+  if(user.claimedBonus){
+    if(user.welcomeBonusClaim)return res.json({success:true,alreadyClaimed:true,...user.welcomeBonusClaim.toObject(),balance:user.balance});
+    return res.status(409).json({error:"Welcome bonus already claimed."});
+  }
+  if(!settings.welcomeBonusEnabled)return res.status(403).json({error:"Welcome bonus is disabled."});
+  const config=welcomeBonusConfig(settings);
+  if(!config)return res.status(503).json({error:"Welcome bonus configuration unavailable."});
+  if(req.body.type!==config.type)return res.status(409).json({error:"Bonus type changed. Refresh and try again."});
+  const reward={...drawWelcomeBonus(config),claimedAt:new Date()};
+  const filter={_id:user._id,banned:false,claimedBonus:{$ne:true}};
+  if(settings.verificationMode!=="disabled")filter.verified=true;
+  const updated=await User.findOneAndUpdate(filter,{$set:{claimedBonus:true,welcomeBonusClaim:reward},$inc:{balance:reward.amount,__v:1}},{new:true,runValidators:true});
+  if(!updated){
+    const current=await User.findById(user._id);
+    if(current&&!current.banned&&current.claimedBonus&&current.welcomeBonusClaim)return res.json({success:true,alreadyClaimed:true,...current.welcomeBonusClaim.toObject(),balance:current.balance});
+    return res.status(409).json({error:"Claim could not complete. Refresh and retry."});
+  }
+  res.json({success:true,...reward,balance:updated.balance});
 });
 
 // ---------- SPIN WHEEL (referral chance reward) ----------
@@ -1981,6 +2033,26 @@ app.post("/api/admin/captcha-channel", checkAdmin, async (req, res) => {
   res.json(settings.captchaForceChannel);
 });
 
+app.post("/api/admin/welcome-bonus",checkAdmin,async(req,res)=>{
+  const {enabled,type,fixed,scratchMin,scratchMax,diceRewards}=req.body;
+  if(typeof enabled!=="boolean"||!["fixed","scratch","dice"].includes(type))return res.status(400).json({error:"Choose a bonus type and ON/OFF status."});
+  const settings=await Settings.getSettings();
+  const patch={welcomeBonusEnabled:enabled,welcomeBonusType:type};
+  if(type==="fixed"){
+    const n=bonusCents(fixed);if(n===null)return res.status(400).json({error:"Enter a fixed bonus from ₹0.01 to ₹1,00,000."});patch.welcomeBonusFixed=n/100;
+  }else if(type==="scratch"){
+    const min=bonusCents(scratchMin),max=bonusCents(scratchMax);
+    if(min===null||max===null||min>max)return res.status(400).json({error:"Enter valid minimum and maximum rewards (max ≥ min)."});patch.welcomeBonusScratchMin=min/100;patch.welcomeBonusScratchMax=max/100;
+  }else{
+    const values=typeof diceRewards==="string"?diceRewards.split(","):Array.isArray(diceRewards)?diceRewards:[];
+    const cents=values.map(bonusCents);
+    if(cents.length!==6||cents.some(n=>n===null))return res.status(400).json({error:"Enter six positive amounts in dice face order 1–6, separated by commas."});
+    patch.welcomeBonusDiceRewards=cents.map(n=>n/100);
+  }
+  const updated=await Settings.findByIdAndUpdate(settings._id,{$set:patch},{new:true,runValidators:true});
+  if(!updated)return res.status(409).json({error:"Settings changed. Refresh and retry."});
+  res.json({success:true,enabled:updated.welcomeBonusEnabled,type:updated.welcomeBonusType,fixed:updated.welcomeBonusFixed,scratchMin:updated.welcomeBonusScratchMin,scratchMax:updated.welcomeBonusScratchMax,diceRewards:updated.welcomeBonusDiceRewards});
+});
 app.post("/api/admin/daily-checkin", checkAdmin, async (req, res) => {
   const { enabled, amount } = req.body;
   const settings = await Settings.getSettings();
