@@ -76,7 +76,7 @@ function mount(app,config){
   async function ready(){await config.connectDB();if(!initialized)initialized=Promise.all([Settings.init(),Order.init(),Tenant.init(),Broadcast.init()]).catch(e=>{initialized=null;throw e});await initialized}
   async function settings(){return Settings.findOneAndUpdate({_id:"global"},{$setOnInsert:{enabled:false,pricePaise:0}},{upsert:true,new:true})}
   async function providerKey(s){const row=s||await settings();const value=row.merchantKeyEncrypted?decrypt(row.merchantKeyEncrypted,key):famKey;if(!value)fail("FamPay merchant key is not configured.",503);return value}
-  function checkoutReady(s){return !!(tokenPattern.test(makerToken)&&(s.merchantKeyEncrypted||famKey))}
+  function checkoutReady(s){return process.env.MAKER_CREATION_ENABLED==="true"&&!!(tokenPattern.test(makerToken)&&(s.merchantKeyEncrypted||famKey))}
   function publicOrder(o){return {id:String(o._id),name:o.name,username:o.username,amount:o.pricePaise/100,qrUrl:o.qrUrl,status:o.status,createdAt:o.createdAt,providerOrder:o.providerOrder,providerReportedUtr:o.providerReportedUtr,expiresAt:new Date(new Date(o.createdAt).getTime()+300000),...(o.status==="paid"?{botId:o.botId}:{})}}
   async function startWorker(tenant){
     const id=String(tenant._id);if(workers.has(id))return workers.get(id).promise;
@@ -152,7 +152,7 @@ function mount(app,config){
   }));
   router.post("/orders/:id/cancel",wrap(async(req,res)=>exclusive(async()=>{ownerOnly(req);if(req.body.noPaymentConfirmed!==true)fail("Check your bank records and confirm no payment was received.");const o=await Order.findOne({_id:req.params.id,status:"pending"});if(!o)fail("Order cannot be cancelled.",409);if(Date.now()-new Date(o.createdAt).getTime()<360000)fail("Wait until the payment QR has expired before cancelling.",409);await Order.updateOne({_id:o._id,status:"pending"},{$set:{status:"cancelled",reviewedAt:new Date(),approvedBy:req.owner},$unset:{tokenEncrypted:1}});res.json({success:true})})));
   router.post("/orders/:id/approve",wrap(async(req,res)=>exclusive(async()=>{
-    ownerOnly(req);const utr=String(req.body.utr||"").trim();if(!/^\d{12}$/.test(utr)||req.body.bankReceiptConfirmed!==true)fail("Confirm a real bank receipt and enter its 12-digit UTR.");
+    ownerOnly(req);if(process.env.MAKER_CREATION_ENABLED!=="true")fail("New bot provisioning is disabled during hosting tests.",503);const utr=String(req.body.utr||"").trim();if(!/^\d{12}$/.test(utr)||req.body.bankReceiptConfirmed!==true)fail("Confirm a real bank receipt and enter its 12-digit UTR.");
     const o=await Order.findById(req.params.id);if(!o||!["pending","review","provisioning","paid"].includes(o.status))fail("Order unavailable.",404);
     if(o.utr&&o.utr!==utr)fail("A different bank receipt was already assigned.",409);
     let t=await Tenant.findById(o.botId);
@@ -319,7 +319,7 @@ function mount(app,config){
     res.json(broadcastResult(await Broadcast.findById(job._id)));
   }));
   app.use("/api/maker/manage",management);
-  app.get("/api/maker/status",(_req,res)=>res.setHeader("Cache-Control","no-store").json({available:true}));
+  app.get("/api/maker/status",async(_req,res)=>{res.setHeader("Cache-Control","no-store");try{await ready();res.json({available:true,creationEnabled:process.env.MAKER_CREATION_ENABLED==="true"})}catch{res.status(503).json({available:false})}});
   app.use("/api/maker",router);
 }
 module.exports={mount,verifyMaker,verifyWebsiteLogin,newWebsiteSession,verifyWebsiteSession,paise,encrypt,decrypt};
