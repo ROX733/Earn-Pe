@@ -67,11 +67,13 @@ function mount(app,config){
   const schema=fields=>new mongoose.Schema(fields,{timestamps:true});
   const Settings=db.model("MakerSettings",schema({_id:String,enabled:{type:Boolean,default:false},pricePaise:{type:Number,default:0}}));
   const Order=db.model("MakerOrder",schema({owner:{type:String,index:true},botId:{type:String,index:true},name:String,username:String,tokenEncrypted:String,pricePaise:Number,providerOrder:{type:String,unique:true,sparse:true},qrUrl:String,status:{type:String,index:true},providerReportedUtr:String,utr:{type:String,unique:true,sparse:true},approvedBy:String,reviewedAt:Date}));
-  const Tenant=db.model("MakerTenant",schema({_id:String,owner:{type:String,index:true},name:String,username:String,tokenEncrypted:String,passwordEncrypted:String,webhookEncrypted:String,orderId:{type:String,unique:true},status:{type:String,enum:["provisioning","active"],default:"provisioning"}}));
+  const Tenant=db.model("MakerTenant",schema({_id:String,owner:{type:String,index:true},name:String,username:String,tokenEncrypted:String,passwordEncrypted:String,webhookEncrypted:String,orderId:{type:String,unique:true},status:{type:String,enum:["provisioning","active","stopped"],default:"provisioning"}}));
+  const Broadcast=db.model("MakerBroadcast",schema({botId:{type:String,index:true},owner:String,requestId:String,text:String,buttons:mongoose.Schema.Types.Mixed,status:{type:String,default:"queued"},cursor:mongoose.Schema.Types.ObjectId,sent:{type:Number,default:0},failed:{type:Number,default:0},uncertain:{type:Number,default:0},total:Number,cutoff:Date,lockedAt:Date}));
+  Broadcast.schema.index({botId:1,requestId:1},{unique:true});
   const workers=new Map();let serial=Promise.resolve();
   function exclusive(fn){const task=serial.then(fn,fn);serial=task.catch(()=>{});return task}
   let initialized;
-  async function ready(){await config.connectDB();if(!initialized)initialized=Promise.all([Settings.init(),Order.init(),Tenant.init()]).catch(e=>{initialized=null;throw e});await initialized}
+  async function ready(){await config.connectDB();if(!initialized)initialized=Promise.all([Settings.init(),Order.init(),Tenant.init(),Broadcast.init()]).catch(e=>{initialized=null;throw e});await initialized}
   async function settings(){return Settings.findOneAndUpdate({_id:"global"},{$setOnInsert:{enabled:false,pricePaise:0}},{upsert:true,new:true})}
   function publicOrder(o){return {id:String(o._id),name:o.name,username:o.username,amount:o.pricePaise/100,qrUrl:o.qrUrl,status:o.status,createdAt:o.createdAt,providerOrder:o.providerOrder,providerReportedUtr:o.providerReportedUtr,expiresAt:new Date(new Date(o.createdAt).getTime()+300000),...(o.status==="paid"?{botId:o.botId}:{})}}
   async function startWorker(tenant){
@@ -166,6 +168,112 @@ function mount(app,config){
     if(result!==true)fail("Webhook registration failed. Retry this same approved order.",502);
     await Tenant.updateOne({_id:o.botId},{$set:{status:"active"}});await Order.updateOne({_id:o._id},{$set:{status:"paid"},$unset:{tokenEncrypted:1}});res.json({success:true,botId:o.botId})
   })));
+  // TBC server-to-server management. User IDs are accepted ONLY from a trusted
+  // Maker server using a separate secret; never accept this credential in a browser.
+  const managementKey=process.env.MAKER_MANAGEMENT_KEY||"";
+  const management=express.Router({caseSensitive:true,strict:true});
+  management.use(express.json({limit:"32kb"}));
+  management.use(async(req,res,next)=>{
+    try{
+      res.setHeader("Cache-Control","no-store");
+      const supplied=String(req.headers["x-maker-management-key"]||"");
+      if(!/^[a-f0-9]{64}$/i.test(managementKey)||supplied.length!==managementKey.length||!crypto.timingSafeEqual(Buffer.from(supplied),Buffer.from(managementKey)))fail("Unauthorized",401);
+      const owner=String(req.headers["x-maker-user-id"]||"");
+      if(!/^\d{1,20}$/.test(owner))fail("Invalid Maker identity",400);
+      req.owner=owner;req.isOwner=config.ADMIN_TELEGRAM_IDS.includes(owner);await ready();next()
+    }catch(e){res.status(e.status||503).json({error:e.status?e.message:"Management unavailable"})}
+  });
+  async function managed(req){
+    const id=String(req.params.id||"");
+    if(!/^\d{5,20}$/.test(id))fail("Invalid bot ID");
+    const t=await Tenant.findOne({_id:id,...(req.isOwner?{}:{owner:req.owner})});
+    if(!t||t.status==="provisioning")fail("Bot not found",404);
+    return t;
+  }
+  const tenantUsers=id=>mongoose.connection.useDb("earnpe_tenant_"+id,{useCache:true}).collection("users");
+  async function summary(t){
+    const users=tenantUsers(t._id);
+    const count=await users.countDocuments({});
+    return {id:t._id,username:t.username,name:t.name,status:t.status,users:count,createdAt:t.createdAt,owner:t.owner,adminUrl:origin+"/bots/"+t._id+"/admin.html"};
+  }
+  management.get("/bots",wrap(async(req,res)=>{
+    const list=await Tenant.find({status:{$in:["active","stopped"]},...(req.isOwner?{}:{owner:req.owner})}).sort({createdAt:-1}).limit(100);
+    res.json({items:await Promise.all(list.map(summary))});
+  }));
+  management.get("/bots/:id",wrap(async(req,res)=>res.json(await summary(await managed(req)))));
+  management.post("/bots/:id/control",wrap(async(req,res)=>exclusive(async()=>{
+    const t=await managed(req);const action=req.body.action;
+    if(!["start","stop","restart"].includes(action))fail("Unknown control action");
+    const token=decrypt(t.tokenEncrypted,key);
+    const desired=origin+"/bots/"+t._id+"/api/webhook";
+    const hook=await telegram(token,"getWebhookInfo");
+    if(hook.url&&hook.url!==desired)fail("Bot is linked to another host. No webhook changed.",409);
+    if(action==="stop"){
+      if(hook.url&&await telegram(token,"deleteWebhook",{drop_pending_updates:false})!==true)fail("Stop not confirmed",502);
+      await Tenant.updateOne({_id:t._id},{$set:{status:"stopped"}});
+      const entry=workers.get(t._id);if(entry?.child)entry.child.kill();workers.delete(t._id);
+    }else{
+      if(action==="restart"){const entry=workers.get(t._id);if(entry?.child)entry.child.kill();workers.delete(t._id)}
+      await startWorker(t);
+      if(await telegram(token,"setWebhook",{url:desired,secret_token:decrypt(t.webhookEncrypted,key),allowed_updates:["message","callback_query","chat_join_request"]})!==true)fail("Start not confirmed",502);
+      await Tenant.updateOne({_id:t._id},{$set:{status:"active"}});
+    }
+    res.json(await summary(await Tenant.findById(t._id)));
+  })));
+  function validateBroadcast(body){
+    const text=typeof body.text==="string"?body.text.trim():"";
+    if(!text||text.length>4096)fail("Enter 1–4096 characters of text.");
+    const buttons=body.buttons===undefined?[]:body.buttons;
+    if(!Array.isArray(buttons)||buttons.length>20)fail("Up to 20 URL buttons allowed.");
+    const markup=buttons.map(b=>{
+      if(typeof b?.text!=="string"||!b.text.trim()||b.text.length>64||typeof b.url!=="string"||b.url.length>2048)fail("Invalid URL button.");
+      let url;try{url=new URL(b.url)}catch{fail("Invalid URL button.")}
+      if(!["https:","http:","tg:"].includes(url.protocol)||!url.hostname||url.username||url.password||/\s/.test(b.url))fail("Invalid URL button.");
+      return [{text:b.text.trim(),url:b.url}];
+    });
+    return {text,markup};
+  }
+  function broadcastResult(job){return {id:String(job._id),botId:job.botId,status:job.status,total:job.total,sent:job.sent,failed:job.failed,uncertain:job.uncertain}}
+  management.post("/bots/:id/broadcasts",wrap(async(req,res)=>{
+    const t=await managed(req);if(t.status!=="active")fail("Start this bot before broadcasting.",409);
+    const requestId=String(req.body.requestId||"");
+    if(!/^[A-Za-z0-9_-]{16,100}$/.test(requestId)||req.body.confirmed!==true)fail("Confirm campaign with a unique request ID.");
+    const {text,markup}=validateBroadcast(req.body);
+    const existing=await Broadcast.findOne({botId:t._id,requestId});
+    if(existing)return res.json(broadcastResult(existing));
+    const cutoff=new Date(),total=await tenantUsers(t._id).countDocuments({banned:{$ne:true},createdAt:{$lte:cutoff}});
+    try{const job=await Broadcast.create({botId:t._id,owner:req.owner,requestId,text,buttons:markup,total,cutoff});res.status(201).json(broadcastResult(job))}
+    catch(e){if(e.code!==11000)throw e;res.json(broadcastResult(await Broadcast.findOne({botId:t._id,requestId})))}
+  }));
+  management.get("/bots/:id/broadcasts/:job",wrap(async(req,res)=>{
+    const t=await managed(req);const job=await Broadcast.findOne({_id:req.params.job,botId:t._id});if(!job)fail("Campaign not found",404);res.json(broadcastResult(job));
+  }));
+  management.post("/bots/:id/broadcasts/:job/step",wrap(async(req,res)=>{
+    const t=await managed(req);if(t.status!=="active")fail("Bot is stopped.",409);
+    // Explicitly stepped jobs: no in-memory fire-and-forget worker. A crashed
+    // send stays uncertain and is not resent automatically.
+    const job=await Broadcast.findOneAndUpdate({_id:req.params.job,botId:t._id,status:{$in:["queued","running"]},$or:[{lockedAt:null},{lockedAt:{$lt:new Date(Date.now()-120000)}}]},{$set:{lockedAt:new Date(),status:"running"}},{new:true});
+    if(!job){const current=await Broadcast.findOne({_id:req.params.job,botId:t._id});if(!current)fail("Campaign not found",404);return res.json(broadcastResult(current))}
+    const token=decrypt(t.tokenEncrypted,key);
+    try{
+      const filter={banned:{$ne:true},createdAt:{$lte:job.cutoff},...(job.cursor?{_id:{$gt:job.cursor}}:{})};
+      const rows=await tenantUsers(t._id).find(filter,{projection:{telegramId:1}}).sort({_id:1}).limit(5).toArray();
+      for(const user of rows){
+        // Reserve the recipient before the network request; a lost response is uncertain.
+        await Broadcast.updateOne({_id:job._id},{$set:{cursor:user._id},$inc:{uncertain:1}});
+        let outcome="uncertain";
+        try{
+          const r=await requestJson("https://api.telegram.org/bot"+token+"/sendMessage",{chat_id:user.telegramId,text:job.text,...(job.buttons?.length?{reply_markup:{inline_keyboard:job.buttons}}:{})});
+          if(r.ok&&r.data?.ok===true)outcome="sent";
+          else if([400,403,429].includes(r.status)&&r.data?.ok===false)outcome="failed";
+        }catch{}
+        if(outcome!=="uncertain")await Broadcast.updateOne({_id:job._id},{$inc:{uncertain:-1,[outcome]:1}});
+      }
+      await Broadcast.updateOne({_id:job._id},{$set:{lockedAt:null,...(rows.length<5?{status:"complete"}:{})}});
+    }catch(e){await Broadcast.updateOne({_id:job._id},{$set:{lockedAt:null}});throw e}
+    res.json(broadcastResult(await Broadcast.findById(job._id)));
+  }));
+  app.use("/api/maker/manage",management);
   app.get("/api/maker/status",(_req,res)=>res.setHeader("Cache-Control","no-store").json({available:true}));
   app.use("/api/maker",router);
 }
