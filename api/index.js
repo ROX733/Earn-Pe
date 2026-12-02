@@ -421,7 +421,7 @@ async function sendVerificationPrompt(chatId, telegramId) {
       parse_mode: "Markdown",
       reply_markup: {
         inline_keyboard: [
-          [{ text: "🔐 Open Verification", web_app: { url: `${APP_URL}/verify.html?uid=${telegramId}&cid=${chatId}&mid=` } }],
+          [{ text: "🔐 Open Verification", web_app: { url: `${APP_URL}/verify.html?v=20261202&uid=${telegramId}&cid=${chatId}&mid=` } }],
         ],
       },
     }
@@ -432,7 +432,7 @@ async function sendVerificationPrompt(chatId, telegramId) {
         [
           {
             text: "🔐 Open Verification",
-            web_app: { url: `${APP_URL}/verify.html?uid=${telegramId}&cid=${chatId}&mid=${sent.message_id}` },
+            web_app: { url: `${APP_URL}/verify.html?v=20261202&uid=${telegramId}&cid=${chatId}&mid=${sent.message_id}` },
           },
         ],
       ],
@@ -731,6 +731,8 @@ async function editToPostVerifyButton(chatId, messageId, telegramId, user) {
 // EXPRESS APP
 // ==================================================
 const app = express();
+app.enable("case sensitive routing");
+app.enable("strict routing");
 // Express 4 does not forward rejected async route promises automatically.
 for(const method of ["get","post"]){
   const original=app[method].bind(app);
@@ -739,7 +741,7 @@ for(const method of ["get","post"]){
 app.use(cors());
 app.use(express.json());
 app.get("/health", (_req, res) => res.status(200).json({ status: "ok" }));
-app.use(express.static(path.join(__dirname, "../public")));
+app.use(express.static(path.join(__dirname, "../public"), {setHeaders(res,file){if(/(?:verify|captcha)\.html$/i.test(file))res.setHeader("Cache-Control","no-store, max-age=0");}}));
 // Temporary safe-mode guard: no reward credits, payouts or balance-changing
 // actions until Telegram initData authentication and atomic accounting land.
 // Keep this guard before the database middleware and all API routes.
@@ -1095,7 +1097,8 @@ app.post("/api/verify",async(req,res)=>{
     const fingerprint=deviceSignal(req.body.fingerprint),canvasFingerprint=deviceSignal(req.body.canvasFingerprint),webglFingerprint=deviceSignal(req.body.webglFingerprint);
     const duplicate=await evaluateDeviceRisk(telegramId,{fingerprint,canvasFingerprint,webglFingerprint});
     // A client-side check is not a reliable proof of fraud; use a server-issued challenge rather than a ban.
-    const configuredRoll=!user.deviceVerificationChallenge&&settings.deviceVerificationFailPercent>0&&Math.random()*100<settings.deviceVerificationFailPercent;
+    // Never randomly penalize genuine users. Device risk only triggers a challenge.
+    const configuredRoll=false;
     const holdReferral=!!user.deviceVerificationHoldReferral||duplicate||(configuredRoll&&settings.deviceVerificationFailAction==="no_refer_bonus");
     const challenge=!!user.deviceVerificationChallenge||passed!==true||!fingerprint||!canvasFingerprint||duplicate||(configuredRoll&&settings.deviceVerificationFailAction==="ban");
     const patch={deviceVerificationChallenge:challenge,deviceVerificationHoldReferral:holdReferral};
