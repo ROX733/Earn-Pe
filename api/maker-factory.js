@@ -70,13 +70,15 @@ function mount(app,config){
   const Tenant=db.model("MakerTenant",schema({_id:String,owner:{type:String,index:true},name:String,username:String,tokenEncrypted:String,passwordEncrypted:String,webhookEncrypted:String,orderId:{type:String,unique:true},status:{type:String,enum:["provisioning","active","stopped","archived"],default:"provisioning"}}));
   const Broadcast=db.model("MakerBroadcast",schema({botId:{type:String,index:true},owner:String,requestId:String,text:String,buttons:mongoose.Schema.Types.Mixed,status:{type:String,default:"queued"},cursor:mongoose.Schema.Types.ObjectId,sent:{type:Number,default:0},failed:{type:Number,default:0},uncertain:{type:Number,default:0},total:Number,cutoff:Date,lockedAt:Date}));
   Broadcast.schema.index({botId:1,requestId:1},{unique:true});
+  const LoginCode=db.model("MakerLoginCode",schema({_id:String,owner:{type:String,unique:true},expiresAt:Date}));
+  LoginCode.schema.index({expiresAt:1},{expireAfterSeconds:0});
   const workers=new Map();let serial=Promise.resolve();
   function exclusive(fn){const task=serial.then(fn,fn);serial=task.catch(()=>{});return task}
   let initialized;
-  async function ready(){await config.connectDB();if(!initialized)initialized=Promise.all([Settings.init(),Order.init(),Tenant.init(),Broadcast.init()]).catch(e=>{initialized=null;throw e});await initialized}
+  async function ready(){await config.connectDB();if(!initialized)initialized=Promise.all([Settings.init(),Order.init(),Tenant.init(),Broadcast.init(),LoginCode.init()]).catch(e=>{initialized=null;throw e});await initialized}
   async function settings(){return Settings.findOneAndUpdate({_id:"global"},{$setOnInsert:{enabled:false,pricePaise:0}},{upsert:true,new:true})}
   async function providerKey(s){const row=s||await settings();const value=row.merchantKeyEncrypted?decrypt(row.merchantKeyEncrypted,key):famKey;if(!value)fail("FamPay merchant key is not configured.",503);return value}
-  function checkoutReady(s){return process.env.MAKER_CREATION_ENABLED==="true"&&!!(tokenPattern.test(makerToken)&&(s.merchantKeyEncrypted||famKey))}
+  function checkoutReady(s){return process.env.MAKER_CREATION_ENABLED==="true"&&!!(s.merchantKeyEncrypted||famKey)}
   function publicOrder(o){return {id:String(o._id),name:o.name,username:o.username,amount:o.pricePaise/100,qrUrl:o.qrUrl,status:o.status,createdAt:o.createdAt,providerOrder:o.providerOrder,providerReportedUtr:o.providerReportedUtr,expiresAt:new Date(new Date(o.createdAt).getTime()+300000),...(o.status==="paid"?{botId:o.botId}:{})}}
   async function startWorker(tenant){
     const id=String(tenant._id);if(workers.has(id))return workers.get(id).promise;
@@ -106,7 +108,19 @@ function mount(app,config){
   const router=express.Router({caseSensitive:true,strict:true});
   router.use(express.json({limit:"32kb"}));
   router.use((req,res,next)=>{res.setHeader("Cache-Control","no-store");res.setHeader("X-Content-Type-Options","nosniff");if(req.method!=="GET"&&req.headers.origin!==origin)return res.status(403).json({error:"Website origin required"});next()});
-  router.get("/website-config",(_req,res)=>tokenPattern.test(makerToken)?res.json({username:"RolexAutopayMakerBot",websiteOnly:true}):res.status(503).json({error:"Website login not configured"}));
+  router.get("/website-config",(_req,res)=>res.json({username:"RolexAutopayMakerBot",websiteOnly:true,oneTimeCode:true}));
+  router.post("/code-login",async(req,res)=>{
+    try{
+      const code=typeof req.body?.code==="string"?req.body.code.trim():"";
+      if(!/^[a-f0-9]{64}$/.test(code))fail("Invalid or expired login code.",401);
+      await ready();
+      const digest=crypto.createHash("sha256").update(code).digest("hex");
+      const item=await LoginCode.findOneAndDelete({_id:digest,expiresAt:{$gt:new Date()}});
+      if(!item)fail("Invalid or expired login code.",401);
+      res.cookie("maker_session",newWebsiteSession(item.owner,key),{httpOnly:true,secure:true,sameSite:"strict",path:"/api/maker",maxAge:3600000});
+      res.json({success:true});
+    }catch(e){res.status(e.status||503).json({error:e.status?e.message:"Login temporarily unavailable"})}
+  });
   router.post("/login",async(req,res)=>{
     try{
       if(!tokenPattern.test(makerToken))fail("Website login is disabled.",503);
@@ -121,14 +135,14 @@ function mount(app,config){
   const wrap=fn=>async(req,res)=>{try{await fn(req,res)}catch(e){res.status(e.status||503).json({error:e.status?e.message:"Request could not complete; refresh before retrying"})}};
   const ownerOnly=req=>{if(!req.isOwner)fail("Owner access required.",403)};
   router.get("/settings",wrap(async(req,res)=>{const s=await settings();const count=await Tenant.countDocuments({status:{$ne:"archived"}});res.json({enabled:s.enabled,price:s.pricePaise/100,isOwner:req.isOwner,capacity:maxTenants,used:count,reserved:await Order.countDocuments({status:{$in:["pending","review"]}}),automaticApproval:false,checkoutReady:checkoutReady(s)})}));
-  router.post("/settings",wrap(async(req,res)=>{ownerOnly(req);const price=paise(req.body.price);if(price===null||typeof req.body.enabled!=="boolean")fail("Set a positive price and enabled status");await Settings.updateOne({_id:"global"},{$set:{pricePaise:price,enabled:req.body.enabled}},{upsert:true});res.json({success:true})}));
+  router.post("/settings",wrap(async(req,res)=>{ownerOnly(req);const price=paise(req.body.price);if(price===null||typeof req.body.enabled!=="boolean")fail("Set a positive price and enabled status");if(req.body.enabled&&!checkoutReady(await settings()))fail("Configure and test payment before enabling.",409);await Settings.updateOne({_id:"global"},{$set:{pricePaise:price,enabled:req.body.enabled}},{upsert:true});res.json({success:true})}));
   router.get("/orders",wrap(async(req,res)=>{const filter=req.isOwner&&req.query.admin==="true"?{}:{owner:req.owner};const rows=await Order.find(filter).sort({createdAt:-1}).limit(50).lean();res.json({items:rows.map(publicOrder)})}));
   router.get("/bots",wrap(async(req,res)=>{const rows=await Tenant.find({owner:req.owner,status:"active"}).lean();res.json({items:rows.map(t=>({id:t._id,name:t.name,username:t.username,appUrl:origin+"/bots/"+t._id+"/index.html",adminUrl:origin+"/bots/"+t._id+"/admin.html",adminPassword:decrypt(t.passwordEncrypted,key)}))})}));
   router.post("/orders",wrap(async(req,res)=>exclusive(async()=>{
     const s=await settings();if(!s.enabled||!s.pricePaise||!checkoutReady(s))fail("Paid bot creation is disabled or checkout is not configured.",503);
     const token=typeof req.body.token==="string"?req.body.token.trim():"";if(!tokenPattern.test(token)||token.split(":")[0]===makerToken.split(":")[0]||token.split(":")[0]===config.BOT_TOKEN.split(":")[0])fail("Provide a new customer BotFather token.");
     const me=await telegram(token,"getMe");const botId=String(me.id);
-    if(!me.is_bot||!me.username||botId!==token.split(":")[0])fail("Invalid bot identity.");
+    if(!me.is_bot||!me.username||botId!==token.split(":")[0]||String(me.username).toLowerCase()==="rolexautopaymakerbot")fail("Invalid customer bot identity.");
     if(await Tenant.exists({_id:botId}))fail("This bot already has a hosting account.",409);
     const webhook=await telegram(token,"getWebhookInfo");if(webhook.url)fail("This bot already has a webhook. Remove it from its previous hosting service yourself before continuing.",409);
     const pending=await Order.findOne({botId,status:{$in:["pending","review"]}}).sort({createdAt:-1});
@@ -185,6 +199,17 @@ function mount(app,config){
       req.owner=owner;req.isOwner=config.ADMIN_TELEGRAM_IDS.includes(owner);await ready();next()
     }catch(e){res.status(e.status||503).json({error:e.status?e.message:"Management unavailable"})}
   });
+  management.post("/login-code",wrap(async(req,res)=>exclusive(async()=>{
+    const code=crypto.randomBytes(32).toString("hex"),digest=crypto.createHash("sha256").update(code).digest("hex");
+    await LoginCode.deleteMany({owner:req.owner});
+    await LoginCode.create({_id:digest,owner:req.owner,expiresAt:new Date(Date.now()+300000)});
+    res.json({code,expiresIn:300});
+  })));
+  management.get("/catalog",wrap(async(req,res)=>{
+    const s=await settings(),used=await Tenant.countDocuments({status:{$ne:"archived"}});
+    const reserved=await Order.countDocuments({status:{$in:["pending","review"]}});
+    res.json({price:s.pricePaise/100,creationAvailable:!!(s.enabled&&checkoutReady(s)&&s.pricePaise&&used+reserved<maxTenants),slotsAvailable:Math.max(0,maxTenants-used-reserved)});
+  }));
   async function managed(req){
     const id=String(req.params.id||"");
     if(!/^\d{5,20}$/.test(id))fail("Invalid bot ID");
