@@ -8,7 +8,7 @@ const TelegramBot = require("node-telegram-bot-api");
 // CONFIG — environment variables (see .env.example)
 // ==================================================
 const { BOT_TOKEN, BOT_USERNAME, MONGO_URI, ADMIN_PASSWORD, DEV_VERIFY_PASSWORD, ADMIN_TELEGRAM_IDS, APP_URL, TELEGRAM_WEBHOOK_SECRET } = require("./config");
-const APP_NAME = process.env.BOT_DISPLAY_NAME || "Earn Pe";
+const APP_NAME = "Earn Pe";
 const POWERED_BY_HANDLE = "@ROXXOP";
 const POWERED_BY_LINK_TEXT = "ROX";
 const POWERED_BY_LINK_URL = "https://t.me/ROXXOP";
@@ -333,7 +333,7 @@ let dbReady = null;
 async function connectDB() {
   if (mongoose.connection.readyState === 1) return;
   if (!dbReady) {
-    dbReady = mongoose.connect(MONGO_URI,process.env.TENANT_DB_NAME?{dbName:process.env.TENANT_DB_NAME}:{}).then(
+    dbReady = mongoose.connect(MONGO_URI).then(
       () => console.log("✅ MongoDB connected"),
       (err) => {
         dbReady = null; // allow retry on next request instead of caching the failure forever
@@ -789,26 +789,8 @@ for(const method of ["get","post"]){
   app[method]=(route,...handlers)=>handlers.length?original(route,...handlers.map(fn=>typeof fn==="function"&&fn.length<4?function(req,res,next){try{Promise.resolve(fn(req,res,next)).catch(next)}catch(e){next(e)}}:fn)):original(route);
 }
 app.use(cors());
-if(process.env.MAKER_FACTORY_ENABLED==="true"&&process.env.TENANT_WORKER!=="true"){
-  try{require("./maker-factory").mount(app,{connectDB,APP_URL,BOT_TOKEN,ADMIN_TELEGRAM_IDS,MONGO_URI});}
-  catch(e){console.error("Maker management startup failed; primary bot remains available:",e.name);}
-}
 app.use(express.json());
 app.get("/health", (_req, res) => res.status(200).json({ status: "ok" }));
-if(process.env.TENANT_WORKER==="true"){
-  const fs=require("node:fs");
-  const safeName=APP_NAME.replace(/[&<>"']/g,x=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[x]));
-  app.get(["/","/index.html","/admin.html","/verify.html","/captcha.html"],(req,res)=>{
-    const file=req.path==="/"?"index.html":req.path.slice(1);
-    const prefix=new URL(APP_URL).pathname;
-    let html=fs.readFileSync(path.join(__dirname,"../public",file),"utf8");
-    html=html.replace(/Earn Pe/g,()=>safeName);
-    // Scope every fetch inside the tenant's own URL. Never route to the primary bot.
-    html=html.replace(/fetch\((path|["']\/api\/[^"']+["'])\s*,/g,(_m,arg)=>"fetch("+JSON.stringify(prefix)+"+"+arg+",");
-    res.setHeader("Cache-Control","no-store");
-    res.type("html").send(html);
-  });
-}
 app.use(express.static(path.join(__dirname, "../public"), {setHeaders(res,file){if(/(?:verify|captcha)\.html$/i.test(file))res.setHeader("Cache-Control","no-store, max-age=0");}}));
 // Temporary safe-mode guard: no reward credits, payouts or balance-changing
 // actions until Telegram initData authentication and atomic accounting land.

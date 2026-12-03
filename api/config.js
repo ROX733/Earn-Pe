@@ -15,8 +15,8 @@ if (!/^\d+:[A-Za-z0-9_-]+$/.test(BOT_TOKEN)) {
   throw new Error("BOT_TOKEN must have the Telegram bot token format");
 }
 const APP_URL = process.env.APP_URL.trim().replace(/\/$/, "");
-if (!/^https:\/\/[\w.-]+(?::\d+)?(?:\/bots\/\d{5,20})?$/.test(APP_URL)) {
-  throw new Error("APP_URL must be an HTTPS origin or a valid bot-specific path");
+if (!/^https:\/\/[\w.-]+(?::\d+)?$/.test(APP_URL)) {
+  throw new Error("APP_URL must be an HTTPS origin without a path");
 }
 const ADMIN_TELEGRAM_IDS = process.env.ADMIN_TELEGRAM_IDS.split(",")
   .map(id => id.trim()).filter(Boolean);
