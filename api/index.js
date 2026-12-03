@@ -2,17 +2,15 @@ const express = require("express");
 const cors = require("cors");
 const path = require("path");
 const mongoose = require("mongoose");
-const TelegramBot = require("node-telegram-bot-api");
+
 
 // ==================================================
 // CONFIG — environment variables (see .env.example)
 // ==================================================
-const { BOT_TOKEN, BOT_USERNAME, MONGO_URI, ADMIN_PASSWORD, DEV_VERIFY_PASSWORD, ADMIN_TELEGRAM_IDS, APP_URL, TELEGRAM_WEBHOOK_SECRET } = require("./config");
-const RAVIPANEL_PASSWORD = ADMIN_PASSWORD;
+const { MONGO_URI, ADMIN_PASSWORD, DEV_VERIFY_PASSWORD } = require("./config");
+
 const APP_NAME = "Earn Pe";
-const POWERED_BY_HANDLE = "@ROXXOP";
-const POWERED_BY_LINK_TEXT = "ROLEX";
-const POWERED_BY_LINK_URL = "https://t.me/rolexMaker_Bot";
+
 
 const PORT = process.env.PORT || 3000;
 
@@ -80,19 +78,6 @@ const channelJoinLogSchema = new mongoose.Schema(
 channelJoinLogSchema.index({ chatId: 1, telegramId: 1 }, { unique: true });
 const ChannelJoinLog = mongoose.models.ChannelJoinLog || mongoose.model("ChannelJoinLog", channelJoinLogSchema);
 
-// Cumulative join counter — once a user is logged as joined for a channel,
-// they stay counted even if they leave later (upsert is a no-op on repeat).
-async function recordChannelJoin(chatId, telegramId) {
-  try {
-    await ChannelJoinLog.updateOne(
-      { chatId: String(chatId), telegramId: String(telegramId) },
-      { $setOnInsert: { chatId: String(chatId), telegramId: String(telegramId) } },
-      { upsert: true }
-    );
-  } catch (err) {
-    // duplicate key races are fine to ignore — it just means it was already logged
-  }
-}
 
 const channelSchema = new mongoose.Schema({
   name: { type: String, required: true },
@@ -268,43 +253,6 @@ async function connectDB() {
   await dbReady;
 }
 
-// ==================================================
-// BOT — webhook mode
-// ==================================================
-const bot = new TelegramBot(BOT_TOKEN, { polling: false });
-
-let BOT_ID = null;
-async function getBotId() {
-  if (!BOT_ID) {
-    const me = await bot.getMe();
-    BOT_ID = me.id;
-  }
-  return BOT_ID;
-}
-
-async function verifyBotIsAdmin(chatId) {
-  try {
-    const botId = await getBotId();
-    const member = await bot.getChatMember(chatId, botId);
-    return ["administrator", "creator"].includes(member.status);
-  } catch (err) {
-    return false;
-  }
-}
-
-async function getUserPhotoUrl(telegramId) {
-  try {
-    const photos = await bot.getUserProfilePhotos(telegramId, { limit: 1 });
-    if (photos.total_count > 0) {
-      const fileId = photos.photos[0][0].file_id;
-      const file = await bot.getFile(fileId);
-      return `https://api.telegram.org/file/bot${BOT_TOKEN}/${file.file_path}`;
-    }
-  } catch (e) {
-    // no photo or bot can't access it — fine, frontend falls back to an emoji avatar
-  }
-  return null;
-}
 
 function today() {
   return new Date().toISOString().slice(0, 10);
@@ -351,227 +299,11 @@ function parseGatewayResult(responseText) {
   return { success: true, reason: "Success" };
 }
 
-async function getForcedPendingChannels(userId, channels) {
-  const forcedChannels = (channels || []).filter((ch) => ch.forced !== false);
-  if (forcedChannels.length === 0) return [];
-
-  const user = await User.findOne({ telegramId: String(userId) }).select("channelJoinRequests");
-  const sentRequests = user?.channelJoinRequests || [];
-
-  const pending = [];
-  for (const ch of forcedChannels) {
-    // A pending join request on a private channel counts as "joined" for
-    // our purposes — we can't see full membership until an admin approves it,
-    // but the request itself proves intent, so we don't block on it.
-    if (sentRequests.includes(String(ch.chatId))) continue;
-
-    try {
-      const member = await bot.getChatMember(ch.chatId, userId);
-      if (["left", "kicked"].includes(member.status)) {
-        pending.push({ name: ch.name, url: ch.url });
-      } else {
-        recordChannelJoin(ch.chatId, userId); // fire-and-forget — cumulative stat, never decrements
-      }
-    } catch (err) {
-      pending.push({ name: ch.name, url: ch.url });
-    }
-  }
-  return pending;
+// Without a messaging integration, membership cannot be verified. Preserve existing forced-channel restrictions.
+async function getForcedPendingChannels(_userId, channels) {
+  return (channels || []).filter(ch => ch.forced !== false).map(ch => ({ name: ch.name, url: ch.url }));
 }
 
-async function checkChannelsJoined(userId, channels) {
-  const pending = await getForcedPendingChannels(userId, channels);
-  return pending.length === 0;
-}
-
-// 1 row = 2 buttons
-function joinChannelsKeyboard(channels) {
-  const rows = [];
-  for (let i = 0; i < channels.length; i += 2) {
-    const pair = channels.slice(i, i + 2).map((ch) => ({
-      text: `📢 ${ch.name}${ch.forced === false ? " (optional)" : ""}`,
-      url: ch.url,
-    }));
-    rows.push(pair);
-  }
-  rows.push([{ text: "✅ I've Joined", callback_data: "check_joined" }]);
-  return { inline_keyboard: rows };
-}
-
-async function sendAccessRestricted(chatId, channels) {
-  await bot.sendMessage(
-    chatId,
-    `🚫 *ACCESS RESTRICTED*\n\n${APP_NAME} use karne ke liye pehle ye channels join karo:`,
-    { parse_mode: "Markdown", reply_markup: joinChannelsKeyboard(channels) }
-  );
-}
-
-async function sendVerificationPrompt(chatId, telegramId) {
-  const sent = await bot.sendMessage(
-    chatId,
-    `🎗️ *WELCOME TO ${APP_NAME.replace("🎗️ ", "").toUpperCase()} BOT*\n\n🚫 ACCESS RESTRICTED\nPlease verify your account to continue.`,
-    {
-      parse_mode: "Markdown",
-      reply_markup: {
-        inline_keyboard: [
-          [{ text: "🔐 Open Verification", web_app: { url: `${APP_URL}/verify.html?uid=${telegramId}&cid=${chatId}&mid=` } }],
-        ],
-      },
-    }
-  );
-  await bot.editMessageReplyMarkup(
-    {
-      inline_keyboard: [
-        [
-          {
-            text: "🔐 Open Verification",
-            web_app: { url: `${APP_URL}/verify.html?uid=${telegramId}&cid=${chatId}&mid=${sent.message_id}` },
-          },
-        ],
-      ],
-    },
-    { chat_id: chatId, message_id: sent.message_id }
-  );
-}
-
-async function sendCaptchaPrompt(chatId, telegramId) {
-  const sent = await bot.sendMessage(
-    chatId,
-    `🎗️ *WELCOME TO ${APP_NAME.replace("🎗️ ", "").toUpperCase()} BOT*\n\n🧮 ACCESS RESTRICTED\nSolve a quick captcha to continue.`,
-    {
-      parse_mode: "Markdown",
-      reply_markup: {
-        inline_keyboard: [
-          [{ text: "🧮 Solve Captcha", web_app: { url: `${APP_URL}/captcha.html?uid=${telegramId}&cid=${chatId}&mid=` } }],
-        ],
-      },
-    }
-  );
-  await bot.editMessageReplyMarkup(
-    {
-      inline_keyboard: [
-        [
-          {
-            text: "🧮 Solve Captcha",
-            web_app: { url: `${APP_URL}/captcha.html?uid=${telegramId}&cid=${chatId}&mid=${sent.message_id}` },
-          },
-        ],
-      ],
-    },
-    { chat_id: chatId, message_id: sent.message_id }
-  );
-}
-
-async function sendMiniAppWelcome(chatId, telegramId) {
-  await bot.sendMessage(chatId, `💰 *WELCOME TO ${APP_NAME}*\n\nRefer & earn! 🧵`, {
-    parse_mode: "Markdown",
-    reply_markup: {
-      inline_keyboard: [[{ text: "🚀 Open Mini App", web_app: { url: `${APP_URL}/index.html?uid=${telegramId}` } }]],
-    },
-  });
-}
-
-async function sendClaimBonusPrompt(chatId, telegramId) {
-  await bot.sendMessage(chatId, `🎉 *VERIFIED!*\n\nAapki verification complete ho gayi hai.\nApna welcome bonus claim karne ke liye niche button dabao 👇`, {
-    parse_mode: "Markdown",
-    reply_markup: {
-      inline_keyboard: [[{ text: "🎁 Claim Bonus", web_app: { url: `${APP_URL}/claim.html?uid=${telegramId}` } }]],
-    },
-  });
-}
-
-// After verification, a user who hasn't filled the Claim Bonus form yet
-// always goes to claim.html first — the main mini app only opens after that.
-async function sendPostVerifyEntry(chatId, telegramId, user) {
-  if (!user || !user.claimedBonus) {
-    await sendClaimBonusPrompt(chatId, telegramId);
-  } else {
-    await sendMiniAppWelcome(chatId, telegramId);
-  }
-}
-
-async function handleEntry(chatId, telegramId) {
-  const settings = await Settings.getSettings();
-
-  if (!settings.botEnabled) {
-    await bot.sendMessage(chatId, "🚫 *Bot is currently OFF*\n\nPlease check back later.", { parse_mode: "Markdown" });
-    return;
-  }
-
-  const user = await User.findOne({ telegramId });
-  const allForcedChannels = settings.channels.filter((c) => c.forced !== false);
-
-  if (user && user.banned) {
-    await sendAccessRestricted(chatId, allForcedChannels);
-    return;
-  }
-
-  const pendingChannels = await getForcedPendingChannels(telegramId, settings.channels);
-  if (pendingChannels.length > 0) {
-    if (user) {
-      user.joinedChannels = false;
-      await user.save();
-    }
-    // On /start, show the FULL channel list — recheck (check_joined) narrows it down to only what's still pending.
-    await sendAccessRestricted(chatId, allForcedChannels);
-    return;
-  }
-
-  if (user) {
-    user.joinedChannels = true;
-    await user.save();
-  }
-
-  if (settings.verificationMode !== "disabled" && (!user || !user.verified)) {
-    if (settings.verificationMode === "captcha") {
-      await sendCaptchaPrompt(chatId, telegramId);
-    } else {
-      await sendVerificationPrompt(chatId, telegramId);
-    }
-  } else {
-    await sendPostVerifyEntry(chatId, telegramId, user);
-  }
-}
-
-async function notifyAdminNewUser(user) {
-  const referrer = user.referredBy ? await User.findOne({ telegramId: user.referredBy }) : null;
-  const userName = user.firstName || user.username || "Unknown";
-  const referrerLine = referrer
-    ? `REFERRER ~ ${referrer.firstName || referrer.username || "Unknown"} (\`${referrer.telegramId}\`)`
-    : `REFERRER ~ None`;
-
-  const buttons = [[{ text: "👤 View User", url: userDeepLink(user) }]];
-  if (referrer) buttons.push([{ text: "👥 View Referrer", url: userDeepLink(referrer) }]);
-
-  const text = `🆕 *NEW USER JOINED IN BOT*\n\nUSER ~ ${userName} (\`${user.telegramId}\`)\n${referrerLine}\n\nPowered by [${POWERED_BY_LINK_TEXT}](${POWERED_BY_LINK_URL})`;
-
-  for (const adminId of ADMIN_TELEGRAM_IDS) {
-    await bot
-      .sendMessage(adminId, text, { parse_mode: "Markdown", reply_markup: { inline_keyboard: buttons } })
-      .catch((err) => console.error("new user notify failed:", err.message));
-  }
-}
-
-async function handleStart(msg) {
-  const chatId = msg.chat.id;
-  const telegramId = String(msg.from.id);
-  const match = /\/start(?:\s+(.+))?/.exec(msg.text || "");
-  const refCode = match && match[1] ? match[1].trim() : null;
-
-  let user = await User.findOne({ telegramId });
-
-  if (!user) {
-    user = await User.create({
-      telegramId,
-      username: msg.from.username || "",
-      firstName: msg.from.first_name || "",
-      referredBy: refCode && refCode !== telegramId ? refCode : null,
-    });
-    await notifyAdminNewUser(user);
-  }
-
-  await handleEntry(chatId, telegramId);
-}
 
 async function resolveUpiRequest(requestId, approve) {
   const reqDoc = await WithdrawalRequest.findById(requestId).catch(() => null);
@@ -587,102 +319,18 @@ async function resolveUpiRequest(requestId, approve) {
       user.balance += reqDoc.amount;
       await user.save();
     }
-    await sendAlert(
-      reqDoc.telegramId,
-      `❌ *Withdrawal Rejected*\n\nAapka ₹${reqDoc.amount} ka UPI withdrawal reject hua. Amount refund kar diya gaya hai.\n💰 Balance: ₹${user ? user.balance : "-"}`
-    );
+
+
   } else {
     await WithdrawalLog.create({ telegramId: reqDoc.telegramId, method: "upi", amount: reqDoc.amount, gatewayName: "UPI" });
-    await sendAlert(
-      reqDoc.telegramId,
-      `✅ *Withdrawal Approved*\n\n₹${reqDoc.payoutAmount} aapke UPI (\`${reqDoc.upiId}\`) pe bheja ja raha hai.`
-    );
+
+
   }
 
-  const statusText = approve ? "✅ APPROVED" : "❌ REJECTED";
-  const editedText = `${statusText}\n\n👤 User ID: \`${reqDoc.telegramId}\`\n💰 Amount: ₹${reqDoc.amount}\n🧾 Tax: ₹${reqDoc.taxAmount}\n💵 Pay: ₹${reqDoc.payoutAmount}\n🏦 UPI ID: \`${reqDoc.upiId}\``;
-
-  for (const am of reqDoc.adminMessages || []) {
-    await bot.editMessageText(editedText, { chat_id: am.chatId, message_id: am.messageId, parse_mode: "Markdown" }).catch(() => {});
-  }
-  if (reqDoc.channelMsgChatId && reqDoc.channelMsgId) {
-    await bot.editMessageText(editedText, { chat_id: reqDoc.channelMsgChatId, message_id: reqDoc.channelMsgId, parse_mode: "Markdown" }).catch(() => {});
-  }
 
   return reqDoc;
 }
 
-async function handleCallbackQuery(query) {
-  const chatId = query.message.chat.id;
-  const telegramId = String(query.from.id);
-
-  if (query.data.startsWith("upi_approve_") || query.data.startsWith("upi_reject_")) {
-    if (!ADMIN_TELEGRAM_IDS.includes(telegramId)) {
-      await bot.answerCallbackQuery(query.id, { text: "❌ Not authorized", show_alert: true });
-      return;
-    }
-    const approve = query.data.startsWith("upi_approve_");
-    const requestId = query.data.replace(approve ? "upi_approve_" : "upi_reject_", "");
-    const result = await resolveUpiRequest(requestId, approve);
-    await bot.answerCallbackQuery(query.id, { text: result ? (approve ? "✅ Approved" : "❌ Rejected") : "Already processed" });
-    return;
-  }
-
-  if (query.data === "check_joined") {
-    const settings = await Settings.getSettings();
-
-    if (!settings.botEnabled) {
-      await bot.answerCallbackQuery(query.id, { text: "🚫 Bot is currently OFF", show_alert: true });
-      return;
-    }
-
-    const user = await User.findOne({ telegramId });
-    if (user && user.banned) {
-      await bot.answerCallbackQuery(query.id, { text: "❌ Aapne abhi tak sabhi channels join nahi kiye!", show_alert: true });
-      return;
-    }
-
-    const pendingNow = await getForcedPendingChannels(telegramId, settings.channels);
-
-    if (pendingNow.length > 0) {
-      await bot.answerCallbackQuery(query.id, {
-        text: `❌ Ye ${pendingNow.length} channel(s) abhi bhi join nahi hui:\n${pendingNow.map((c) => "• " + c.name).join("\n")}`,
-        show_alert: true,
-      });
-      // Refresh the message so it only shows the channels still pending —
-      // if the user already joined some, those disappear from the list.
-      await bot
-        .editMessageReplyMarkup(joinChannelsKeyboard(pendingNow), { chat_id: chatId, message_id: query.message.message_id })
-        .catch(() => {});
-      return;
-    }
-
-    await bot.answerCallbackQuery(query.id, { text: "✅ Verified! Continuing..." });
-
-    if (user) {
-      user.joinedChannels = true;
-      await user.save();
-    }
-
-    if (settings.verificationMode !== "disabled" && (!user || !user.verified)) {
-      if (settings.verificationMode === "captcha") {
-        await sendCaptchaPrompt(chatId, telegramId);
-      } else {
-        await sendVerificationPrompt(chatId, telegramId);
-      }
-    } else {
-      await sendPostVerifyEntry(chatId, telegramId, user);
-    }
-  }
-}
-
-async function sendAlert(telegramId, text) {
-  try {
-    await bot.sendMessage(telegramId, text, { parse_mode: "Markdown" });
-  } catch (err) {
-    console.error("sendAlert failed:", err.message);
-  }
-}
 
 async function banUser(telegramId, reason) {
   const user = await User.findOne({ telegramId });
@@ -691,44 +339,9 @@ async function banUser(telegramId, reason) {
     user.banReason = reason || "Verification failed";
     await user.save();
   }
-  await sendAlert(telegramId, `⛔ *INSTANT BAN*\n\nAapko bot aur mini app se ban kar diya gaya hai.\nReason: ${reason || "Verification failed"}`);
+
 }
 
-async function editToMiniAppButton(chatId, messageId, telegramId) {
-  try {
-    await bot.editMessageText(`💰 *WELCOME TO ${APP_NAME}*`, {
-      chat_id: chatId,
-      message_id: messageId,
-      parse_mode: "Markdown",
-      reply_markup: { inline_keyboard: [[{ text: "🚀 Open Mini App", web_app: { url: `${APP_URL}/index.html?uid=${telegramId}` } }]] },
-    });
-  } catch (err) {
-    console.error("editToMiniAppButton failed:", err.message);
-  }
-}
-
-async function editToClaimBonusButton(chatId, messageId, telegramId) {
-  try {
-    await bot.editMessageText(`🎉 *VERIFIED!*\n\nApna welcome bonus claim karo 👇`, {
-      chat_id: chatId,
-      message_id: messageId,
-      parse_mode: "Markdown",
-      reply_markup: { inline_keyboard: [[{ text: "🎁 Claim Bonus", web_app: { url: `${APP_URL}/claim.html?uid=${telegramId}` } }]] },
-    });
-  } catch (err) {
-    console.error("editToClaimBonusButton failed:", err.message);
-  }
-}
-
-// Picks claim-bonus vs mini-app button depending on whether the user has
-// already filled the Claim Bonus form.
-async function editToPostVerifyButton(chatId, messageId, telegramId, user) {
-  if (!user || !user.claimedBonus) {
-    await editToClaimBonusButton(chatId, messageId, telegramId);
-  } else {
-    await editToMiniAppButton(chatId, messageId, telegramId);
-  }
-}
 
 // ==================================================
 // EXPRESS APP
@@ -741,7 +354,7 @@ app.use(express.static(path.join(__dirname, "../public")));
 // Temporary safe-mode guard: no reward credits, payouts or balance-changing
 // actions until Telegram initData authentication and atomic accounting land.
 // Keep this guard before the database middleware and all API routes.
-const SAFE_MODE = process.env.SAFE_MODE !== "false";
+const SAFE_MODE = true; // No authenticated independent user sessions or atomic payout accounting yet.
 const safeModeBlockedRoutes = new Set([
   "/api/verify", "/api/captcha/submit", "/api/captcha/fallback-check",
   "/api/checkin", "/api/claim-bonus", "/api/spin/wheel",
@@ -802,111 +415,6 @@ app.post("/api/devverify/settings", checkDevVerifyAdmin, async (req, res) => {
   });
 });
 
-// ---------- TELEGRAM WEBHOOK ----------
-async function handleChatJoinRequest(joinReq) {
-  try {
-    const chatId = String(joinReq.chat.id);
-    const telegramId = String(joinReq.from.id);
-
-    const settings = await Settings.getSettings();
-    const isOurChannel = settings.channels.some((ch) => String(ch.chatId) === chatId || ch.chatId === `@${joinReq.chat.username}`);
-    if (!isOurChannel) return;
-
-    const user = await User.findOne({ telegramId });
-    if (!user) return;
-
-    if (!user.channelJoinRequests) user.channelJoinRequests = [];
-    if (!user.channelJoinRequests.includes(chatId)) {
-      user.channelJoinRequests.push(chatId);
-      await user.save();
-    }
-    recordChannelJoin(chatId, telegramId); // fire-and-forget — counts toward the channel's join stat
-  } catch (err) {
-    console.error("chat_join_request record failed:", err.message);
-  }
-}
-
-// ---------- /ravipanel — in-bot Admin Panel access ----------
-const ravipanelAwaitingPassword = new Set(); // telegramIds currently being asked for the password
-
-async function handleRavipanelCommand(msg) {
-  const chatId = msg.chat.id;
-  const telegramId = String(msg.from.id);
-  if (!ADMIN_TELEGRAM_IDS.includes(telegramId)) {
-    await bot.sendMessage(chatId, "❌ Not authorized.");
-    return;
-  }
-  ravipanelAwaitingPassword.add(telegramId);
-  await bot.sendMessage(chatId, "🔐 *Admin Panel*\n\nPassword bhejo:", { parse_mode: "Markdown" });
-}
-
-async function handleRavipanelPasswordAttempt(msg) {
-  const chatId = msg.chat.id;
-  const telegramId = String(msg.from.id);
-  ravipanelAwaitingPassword.delete(telegramId);
-
-  if ((msg.text || "").trim() !== RAVIPANEL_PASSWORD) {
-    await bot.sendMessage(chatId, "❌ Galat password.");
-    return;
-  }
-
-  await bot.sendMessage(chatId, `✅ *Access Granted*`, {
-    parse_mode: "Markdown",
-    reply_markup: {
-      inline_keyboard: [[{ text: "🛠️ Open Admin Panel", web_app: { url: `${APP_URL}/admin.html` } }]],
-    },
-  });
-}
-
-app.post("/api/webhook", (req, res, next) => {
-  if (req.headers["x-telegram-bot-api-secret-token"] !== TELEGRAM_WEBHOOK_SECRET) {
-    return res.sendStatus(403);
-  }
-  next();
-}, async (req, res) => {
-  try {
-    const update = req.body;
-    const telegramId = update.message?.from?.id ? String(update.message.from.id) : null;
-
-    if (update.message && update.message.text && /^\/start/.test(update.message.text)) {
-      await handleStart(update.message);
-    } else if (update.message && update.message.text && /^\/ravipanel/.test(update.message.text)) {
-      await handleRavipanelCommand(update.message);
-    } else if (update.message && telegramId && ravipanelAwaitingPassword.has(telegramId)) {
-      await handleRavipanelPasswordAttempt(update.message);
-    } else if (update.callback_query) {
-      await handleCallbackQuery(update.callback_query);
-    } else if (update.chat_join_request) {
-      await handleChatJoinRequest(update.chat_join_request);
-    }
-    res.sendStatus(200);
-  } catch (err) {
-    console.error("Webhook error:", err);
-    res.sendStatus(200);
-  }
-});
-
-app.post("/api/admin/set-webhook", checkAdmin, async (req, res) => {
-  try {
-    const result = await bot.setWebHook(`${APP_URL}/api/webhook`, {
-      allowed_updates: ["message", "callback_query", "chat_join_request"],
-      secret_token: TELEGRAM_WEBHOOK_SECRET,
-    });
-    res.json({ success: result, webhook: `${APP_URL}/api/webhook` });
-  } catch (err) {
-    res.status(500).json({ error: err.message });
-  }
-});
-
-app.get("/api/admin/webhook-info", checkAdmin, async (req, res) => {
-  try {
-    const response = await fetch(`https://api.telegram.org/bot${BOT_TOKEN}/getWebhookInfo`);
-    const data = await response.json();
-    res.json({ ok: data.ok, result: data.result ? { url: data.result.url, pending_update_count: data.result.pending_update_count, last_error_message: data.result.last_error_message } : undefined });
-  } catch (err) {
-    res.status(500).json({ error: "Could not fetch webhook status" });
-  }
-});
 
 // ---------- USER-FACING API ----------
 
@@ -950,7 +458,7 @@ app.get("/api/user/:telegramId", async (req, res) => {
     realName: user.realName,
     username: user.username,
     firstName: user.firstName,
-    profilePhotoUrl: await getUserPhotoUrl(telegramId),
+    profilePhotoUrl: null,
 
     referMode: settings.referMode,
     referAmount: settings.referAmount,
@@ -980,7 +488,7 @@ app.get("/api/user/:telegramId", async (req, res) => {
     giftCardCooldownRemaining,
     gateways: settings.gateways.map((g) => ({ id: g._id, name: g.name })),
 
-    botUsername: BOT_USERNAME,
+    botUsername: "", // legacy frontend field; no linked bot
     botEnabled: settings.botEnabled,
 
     verificationMode: settings.verificationMode,
@@ -1064,7 +572,7 @@ app.get("/api/leaderboard", async (req, res) => {
     rewards: settings.leaderboardRewards,
     prizeBy: settings.leaderboardPrizeBy,
     sponsor: settings.leaderboardSponsor,
-    poweredBy: POWERED_BY_HANDLE,
+
   });
 });
 
@@ -1076,7 +584,7 @@ app.post("/api/verify", async (req, res) => {
   const ip = getClientIp(req);
 
   if (user.verified) {
-    if (chatId && messageId) await editToPostVerifyButton(chatId, messageId, telegramId, user);
+
     return res.json({ verified: true });
   }
 
@@ -1086,15 +594,8 @@ app.post("/api/verify", async (req, res) => {
   // banned user's fingerprint/IP were only ever saved on SUCCESS, so a
   // repeat attempt had nothing on file to compare against.)
   if (user.banned) {
-    if (chatId && messageId) {
-      await bot
-        .editMessageText(`⛔ *VERIFICATION FAILED*\n\n${user.banReason || "Verification failed"}\n\nAapko ban kar diya gaya hai.`, {
-          chat_id: chatId,
-          message_id: messageId,
-          parse_mode: "Markdown",
-        })
-        .catch(() => {});
-    }
+
+
     return res.json({ banned: true });
   }
 
@@ -1165,15 +666,8 @@ app.post("/api/verify", async (req, res) => {
 
   if (banReason) {
     await banUser(telegramId, banReason);
-    if (chatId && messageId) {
-      await bot
-        .editMessageText(`⛔ *VERIFICATION FAILED*\n\n${banReason}\n\nAapko ban kar diya gaya hai.`, {
-          chat_id: chatId,
-          message_id: messageId,
-          parse_mode: "Markdown",
-        })
-        .catch(() => {});
-    }
+
+
     return res.json({ banned: true });
   }
 
@@ -1182,7 +676,6 @@ app.post("/api/verify", async (req, res) => {
 
   if (referrer && !skipReferralBonus) await creditReferralBonus(user, referrer);
 
-  if (chatId && messageId) await editToPostVerifyButton(chatId, messageId, telegramId, user);
 
   res.json({ verified: true });
 });
@@ -1191,34 +684,26 @@ async function creditReferralBonus(user, referrer) {
   if (!referrer || referrer.banned) return;
   const settings = await Settings.getSettings();
   referrer.referCount += 1;
-  let alertText;
+
 
   if (settings.referMode === "chance") {
     referrer.spinChances = (referrer.spinChances || 0) + 1;
-    alertText = `🎉 *1 Spin* Credited to Your Balance!\n\n👤 Invited: \`${user.telegramId}\``;
+
   } else {
     referrer.balance += settings.referAmount;
-    alertText = `🎉 *₹${settings.referAmount}* Credited to Your Balance!\n\n👤 Invited: \`${user.telegramId}\``;
+
   }
 
   // Scratch Card — only for fixed-amount refer mode, every Nth referral
   let earnedScratchCard = false;
   if (settings.referMode === "amount" && settings.scratchCardReferThreshold > 0 && referrer.referCount % settings.scratchCardReferThreshold === 0) {
     referrer.pendingScratchCards = (referrer.pendingScratchCards || 0) + 1;
-    earnedScratchCard = true;
+
   }
 
   await referrer.save();
-  await sendAlert(referrer.telegramId, alertText);
 
-  if (earnedScratchCard) {
-    await bot.sendMessage(referrer.telegramId, `🎊 *YOU WON A SCRATCH CARD!*\n\nOpen the Mini App for rewards.`, {
-      parse_mode: "Markdown",
-      reply_markup: {
-        inline_keyboard: [[{ text: "🎟️ Claim Scratch Card", web_app: { url: `${APP_URL}/scratchcard.html?uid=${referrer.telegramId}` } }]],
-      },
-    }).catch((err) => console.error("scratch card notify failed:", err.message));
-  }
+
 }
 
 // ---------- CAPTCHA VERIFICATION ----------
@@ -1283,7 +768,7 @@ app.post("/api/captcha/submit", async (req, res) => {
     await user.save();
 
     if (referrer) await creditReferralBonus(user, referrer);
-    if (chatId && messageId) await editToPostVerifyButton(chatId, messageId, telegramId, user);
+
 
     return res.json({ passed: true });
   }
@@ -1296,43 +781,8 @@ app.post("/api/captcha/submit", async (req, res) => {
   });
 });
 
-app.post("/api/captcha/fallback-check", async (req, res) => {
-  const { telegramId, chatId, messageId } = req.body;
-  const user = await User.findOne({ telegramId });
-  if (!user) return res.status(404).json({ error: "User not found" });
-  if (user.banned) return res.status(403).json({ error: "You are banned by an admin. Please contact admin." });
-  if (user.verified) return res.json({ joined: true, verified: true });
+app.post("/api/captcha/fallback-check", (_req, res) => res.status(410).json({ error: "Channel-based verification is no longer available." }));
 
-  const settings = await Settings.getSettings();
-  const ch = settings.captchaForceChannel;
-  if (!ch?.chatId) return res.status(400).json({ error: "Captcha fallback channel not configured" });
-
-  let joined = false;
-  if (user.channelJoinRequests?.includes(String(ch.chatId))) {
-    joined = true;
-  } else {
-    try {
-      const member = await bot.getChatMember(ch.chatId, telegramId);
-      joined = !["left", "kicked"].includes(member.status);
-    } catch (e) {
-      joined = false;
-    }
-  }
-
-  if (!joined) return res.json({ joined: false, channel: ch });
-
-  // Passed via the fallback channel, not a clean captcha pass — mark it,
-  // finish verification, but deliberately DO NOT credit the referrer.
-  user.verified = true;
-  user.verifiedViaFallbackChannel = true;
-  user.captchaAnswer = null;
-  user.captchaExpiresAt = null;
-  await user.save();
-
-  if (chatId && messageId) await editToPostVerifyButton(chatId, messageId, telegramId, user);
-
-  res.json({ joined: true, verified: true });
-});
 
 // ---------- DAILY CHECK-IN ----------
 
@@ -1343,7 +793,7 @@ app.post("/api/checkin", async (req, res) => {
   if (user.banned) return res.status(403).json({ error: "You are banned by an admin. Please contact admin." });
 
   const settings = await Settings.getSettings();
-  if (!settings.botEnabled) return res.status(403).json({ error: "Bot is currently off" });
+  if (!settings.botEnabled) return res.status(403).json({ error: "Mini app is currently off" });
   if (!settings.dailyCheckinEnabled) return res.status(403).json({ error: "Daily check-in is currently off" });
 
   const t = today();
@@ -1355,7 +805,6 @@ app.post("/api/checkin", async (req, res) => {
   user.balance += settings.dailyCheckinAmount;
   await user.save();
 
-  await sendAlert(telegramId, `🎯 *Daily Check-in!*\n\n+₹${settings.dailyCheckinAmount}\n🔥 Streak: ${user.checkinStreak} din\n💰 Balance: ₹${user.balance}`);
 
   res.json({ success: true, amount: settings.dailyCheckinAmount, balance: user.balance, streak: user.checkinStreak });
 });
@@ -1377,7 +826,7 @@ app.post("/api/claim-bonus", async (req, res) => {
   if (!/^\S+@\S+\.\S+$/.test(email.trim())) return res.status(400).json({ error: "Enter a valid email address" });
 
   const settings = await Settings.getSettings();
-  if (!settings.botEnabled) return res.status(403).json({ error: "Bot is currently off" });
+  if (!settings.botEnabled) return res.status(403).json({ error: "Mini app is currently off" });
 
   user.realName = name.trim();
   if (username) user.username = String(username).replace(/^@/, "").trim();
@@ -1394,7 +843,7 @@ app.post("/api/claim-bonus", async (req, res) => {
   user.checkinStreak = 1;
   await user.save();
 
-  await sendAlert(telegramId, `🎁 *Bonus Claimed!*\n\n+₹${bonusAmount} credited\n💰 Balance: ₹${user.balance}`);
+
   if (chatId && messageId) await editToMiniAppButton(chatId, messageId, telegramId);
 
   res.json({ success: true, amount: bonusAmount, balance: user.balance });
@@ -1409,7 +858,7 @@ app.post("/api/spin/wheel", async (req, res) => {
   if (user.banned) return res.status(403).json({ error: "You are banned by an admin. Please contact admin." });
 
   const settings = await Settings.getSettings();
-  if (!settings.botEnabled) return res.status(403).json({ error: "Bot is currently off" });
+  if (!settings.botEnabled) return res.status(403).json({ error: "Mini app is currently off" });
   if (!user.spinChances || user.spinChances <= 0) return res.status(400).json({ error: "No spin chances left" });
 
   const segments = settings.spinWheelSegments && settings.spinWheelSegments.length ? settings.spinWheelSegments : [10];
@@ -1420,7 +869,6 @@ app.post("/api/spin/wheel", async (req, res) => {
   user.balance += reward;
   await user.save();
 
-  await sendAlert(telegramId, `🎡 *Spin Wheel Win!*\n\n+₹${reward}\n💰 Balance: ₹${user.balance}`);
 
   res.json({ segmentIndex, segments, reward, balance: user.balance, spinChancesLeft: user.spinChances });
 });
@@ -1434,7 +882,7 @@ app.post("/api/giftcode/claim", async (req, res) => {
   if (user.banned) return res.status(403).json({ error: "You are banned by an admin. Please contact admin." });
 
   const settings = await Settings.getSettings();
-  if (!settings.botEnabled) return res.status(403).json({ error: "Bot is currently off" });
+  if (!settings.botEnabled) return res.status(403).json({ error: "Mini app is currently off" });
 
   const gift = await GiftCode.findOne({ code: (code || "").trim().toUpperCase() });
   if (!gift || !gift.active) return res.status(404).json({ error: "Invalid or expired gift code" });
@@ -1452,7 +900,6 @@ app.post("/api/giftcode/claim", async (req, res) => {
   user.balance += gift.amountPerUser;
   await user.save();
 
-  await sendAlert(telegramId, `🎁 *Gift Code Claimed!*\n\n+₹${gift.amountPerUser} aapke balance me add ho gaya.\n💰 Balance: ₹${user.balance}`);
 
   res.json({ success: true, amount: gift.amountPerUser, balance: user.balance });
 });
@@ -1467,7 +914,7 @@ app.post("/api/scratchcard/claim", async (req, res) => {
   if (!user.pendingScratchCards || user.pendingScratchCards <= 0) return res.status(400).json({ error: "No scratch card available" });
 
   const settings = await Settings.getSettings();
-  if (!settings.botEnabled) return res.status(403).json({ error: "Bot is currently off" });
+  if (!settings.botEnabled) return res.status(403).json({ error: "Mini app is currently off" });
 
   const min = settings.scratchCardMinReward;
   const max = settings.scratchCardMaxReward;
@@ -1477,7 +924,6 @@ app.post("/api/scratchcard/claim", async (req, res) => {
   user.balance += reward;
   await user.save();
 
-  await sendAlert(telegramId, `🎟️ *Scratch Card Opened!*\n\n+₹${reward} credited\n💰 Balance: ₹${user.balance}`);
 
   res.json({ success: true, reward, balance: user.balance, cardsLeft: user.pendingScratchCards });
 });
@@ -1491,7 +937,7 @@ app.post("/api/withdraw", async (req, res) => {
   if (user.banned) return res.status(403).json({ error: "You are banned by an admin. Please contact admin." });
 
   const settings = await Settings.getSettings();
-  if (!settings.botEnabled) return res.status(403).json({ error: "Bot is currently off" });
+  if (!settings.botEnabled) return res.status(403).json({ error: "Mini app is currently off" });
   if (!settings.withdrawWalletEnabled) return res.status(403).json({ error: "Wallet withdrawal is currently off" });
 
   const cooldownMs = (settings.walletWithdrawCooldownMinutes || 0) * 60000;
@@ -1537,24 +983,10 @@ app.post("/api/withdraw", async (req, res) => {
     const resultText = await response.text();
     const gatewayResult = parseGatewayResult(resultText);
 
-    const maskedNumber = maskNumber(walletNumber);
-    const userLine = `👤 [${escapeMd(user.firstName || user.username || "User")}](${userDeepLink(user)}) (\`${telegramId}\`)`;
-    const taxLine = taxPercent > 0 ? `\n🧾 Tax (${taxPercent}%): ₹${taxAmount}` : "";
 
     if (!gatewayResult.success) {
       // Gateway rejected the payout — refund nothing (balance was never deducted yet), just report.
-      const failText = `❌ *Withdrawal Failed*\n\nReason: *${gatewayResult.reason}*\n💰 Amount: ₹${amt}\n🏦 Wallet: ${maskedNumber}\n🔌 Gateway: ${gateway.name}\n\nTry again ya doosra gateway try karo.`;
-      await sendAlert(telegramId, failText);
 
-      if (settings.payoutChannel?.chatId) {
-        bot
-          .sendMessage(
-            settings.payoutChannel.chatId,
-            `🔴 *WITHDRAWAL — FAILED*\n\n${userLine}\n💰 Amount: ₹${amt}${taxLine}\n🏦 Number: \`${maskedNumber}\`\n🔌 Gateway: *${gateway.name}*\n⚠️ Error: *${gatewayResult.reason}*\n📩 Response: \`${(resultText || "").slice(0, 200)}\``,
-            { parse_mode: "Markdown", disable_web_page_preview: true }
-          )
-          .catch((err) => console.error("Payout channel notify failed:", err.message));
-      }
 
       return res.status(400).json({ error: `Withdrawal failed: ${gatewayResult.reason}` });
     }
@@ -1567,20 +999,6 @@ app.post("/api/withdraw", async (req, res) => {
 
     await WithdrawalLog.create({ telegramId, method: "wallet", amount: amt, gatewayName: gateway.name });
 
-    await sendAlert(
-      telegramId,
-      `✅ *Withdrawal Successful*\n\n💸 Requested: ₹${amt}${taxLine}\n💵 Payout: ₹${payoutAmount}\n🏦 Wallet: ${maskedNumber}\n🔌 Gateway: ${gateway.name}\n💰 New Balance: ₹${user.balance}`
-    );
-
-    if (settings.payoutChannel?.chatId) {
-      bot
-        .sendMessage(
-          settings.payoutChannel.chatId,
-          `🟢 *WITHDRAWAL — SUCCESS*\n\n${userLine}\n💰 Amount: ₹${amt}${taxLine}\n💵 Payout: ₹${payoutAmount}\n🏦 Number: \`${maskedNumber}\`\n🔌 Gateway: *${gateway.name}*\n📩 Response: \`${(resultText || "").slice(0, 200)}\``,
-          { parse_mode: "Markdown", disable_web_page_preview: true }
-        )
-        .catch((err) => console.error("Payout channel notify failed:", err.message));
-    }
 
     res.json({ success: true, balance: user.balance, requestedAmount: amt, taxPercent, taxAmount, payoutAmount, gatewayResponse: resultText });
   } catch (err) {
@@ -1598,7 +1016,7 @@ app.post("/api/withdraw/upi", async (req, res) => {
   if (user.banned) return res.status(403).json({ error: "You are banned by an admin. Please contact admin." });
 
   const settings = await Settings.getSettings();
-  if (!settings.botEnabled) return res.status(403).json({ error: "Bot is currently off" });
+  if (!settings.botEnabled) return res.status(403).json({ error: "Mini app is currently off" });
   if (!settings.withdrawUpiEnabled) return res.status(403).json({ error: "UPI withdrawal is currently off" });
 
   const cooldownMs = (settings.upiWithdrawCooldownMinutes || 0) * 60000;
@@ -1642,31 +1060,6 @@ app.post("/api/withdraw/upi", async (req, res) => {
     status: "pending",
   });
 
-  const text = `🟡 *New UPI Withdrawal Request*\n\n👤 User ID: \`${telegramId}\`\n💰 Amount: ₹${amt}\n🧾 Tax (${taxPercent}%): ₹${taxAmount}\n💵 Pay: ₹${payoutAmount}\n🏦 UPI ID: \`${cleanUpi}\``;
-  const buttons = {
-    inline_keyboard: [[{ text: "✅ Approve", callback_data: `upi_approve_${reqDoc._id}` }, { text: "❌ Reject", callback_data: `upi_reject_${reqDoc._id}` }]],
-  };
-
-  reqDoc.adminMessages = [];
-  for (const adminId of ADMIN_TELEGRAM_IDS) {
-    try {
-      const adminMsg = await bot.sendMessage(adminId, text, { parse_mode: "Markdown", reply_markup: buttons });
-      reqDoc.adminMessages.push({ chatId: String(adminMsg.chat.id), messageId: adminMsg.message_id });
-    } catch (e) {
-      console.error("admin notify failed", e.message);
-    }
-  }
-
-  if (settings.payoutChannel?.chatId) {
-    try {
-      const chMsg = await bot.sendMessage(settings.payoutChannel.chatId, text, { parse_mode: "Markdown", reply_markup: buttons });
-      reqDoc.channelMsgChatId = String(chMsg.chat.id);
-      reqDoc.channelMsgId = chMsg.message_id;
-    } catch (e) {
-      console.error("channel notify failed", e.message);
-    }
-  }
-  await reqDoc.save();
 
   res.json({ success: true, requestId: reqDoc._id, taxAmount, payoutAmount, balance: user.balance });
 });
@@ -1695,7 +1088,7 @@ app.post("/api/giftcard/redeem", async (req, res) => {
   if (user.banned) return res.status(403).json({ error: "You are banned by an admin. Please contact admin." });
 
   const settings = await Settings.getSettings();
-  if (!settings.botEnabled) return res.status(403).json({ error: "Bot is currently off" });
+  if (!settings.botEnabled) return res.status(403).json({ error: "Mini app is currently off" });
   if (!settings.withdrawGiftCardEnabled) return res.status(403).json({ error: "Gift Card withdrawal is currently off" });
 
   const cooldownMs = (settings.giftCardCooldownMinutes || 0) * 60000;
@@ -1731,20 +1124,6 @@ app.post("/api/giftcard/redeem", async (req, res) => {
 
   await WithdrawalLog.create({ telegramId, method: "giftcard", amount: denom, gatewayName: "Google Play" });
 
-  await sendAlert(
-    telegramId,
-    `🎮 *Google Play Code Redeemed!*\n\n💰 Value: ₹${denom}\n🔑 Code: \`${claimedCode.code}\`\n💳 New Balance: ₹${user.balance}`
-  );
-
-  if (settings.payoutChannel?.chatId) {
-    bot
-      .sendMessage(
-        settings.payoutChannel.chatId,
-        `🎮 *Google Play Redeem*\n\n👤 [${escapeMd(user.firstName || user.username || "User")}](${userDeepLink(user)}) (\`${telegramId}\`)\n💰 Value: ₹${denom}\n🔑 Code: \`${maskNumber(claimedCode.code)}\``,
-        { parse_mode: "Markdown", disable_web_page_preview: true }
-      )
-      .catch((err) => console.error("Payout channel notify failed:", err.message));
-  }
 
   res.json({ success: true, code: claimedCode.code, denomination: denom, balance: user.balance });
 });
@@ -1822,45 +1201,9 @@ app.get("/api/admin/channel-stats", checkAdmin, async (req, res) => {
   res.json({ channels, totalMembersJoin });
 });
 
-// Scans every added channel/group/private chat and checks whether the bot
-// is still an admin there. Reports anything that's broken and pings the
-// bot admin(s) in chat too.
-app.post("/api/admin/check-bot-admin", checkAdmin, async (req, res) => {
-  const settings = await Settings.getSettings();
-  const missingAdmin = [];
 
-  for (const ch of settings.channels) {
-    const isAdmin = await verifyBotIsAdmin(ch.chatId);
-    if (!isAdmin) missingAdmin.push({ name: ch.name, chatId: ch.chatId });
-  }
+app.post("/api/admin/channels/add", checkAdmin, (_req, res) => res.status(410).json({ error: "Channel integration is no longer available." }));
 
-  if (missingAdmin.length > 0) {
-    const list = missingAdmin.map((c) => `• ${c.name} (\`${c.chatId}\`)`).join("\n");
-    const text = `⚠️ *Bot Admin Check*\n\nBot is NO LONGER admin in:\n${list}\n\nForce-join / broadcast will not work correctly for these until the bot is re-added as admin.`;
-    for (const adminId of ADMIN_TELEGRAM_IDS) {
-      await bot.sendMessage(adminId, text, { parse_mode: "Markdown" }).catch((err) => console.error("admin-check notify failed:", err.message));
-    }
-  }
-
-  res.json({ checked: settings.channels.length, missingAdmin, allGood: missingAdmin.length === 0 });
-});
-
-app.post("/api/admin/channels/add", checkAdmin, async (req, res) => {
-  const { name, url, chatId, forced } = req.body;
-  const isForced = forced !== false;
-
-  if (isForced) {
-    const isAdmin = await verifyBotIsAdmin(chatId);
-    if (!isAdmin) {
-      return res.status(400).json({ error: "Bot is not admin in this channel. Pehle bot ko channel me admin banao, phir add karo." });
-    }
-  }
-
-  const settings = await Settings.getSettings();
-  settings.channels.push({ name, url, chatId, forced: isForced, adminIssueNotified: false });
-  await settings.save();
-  res.json(settings.channels);
-});
 
 app.post("/api/admin/channels/remove", checkAdmin, async (req, res) => {
   const { channelId } = req.body;
@@ -1870,42 +1213,8 @@ app.post("/api/admin/channels/remove", checkAdmin, async (req, res) => {
   res.json(settings.channels);
 });
 
-app.post("/api/admin/channels/toggle-force", checkAdmin, async (req, res) => {
-  const { channelId, forced } = req.body;
-  const settings = await Settings.getSettings();
-  const ch = settings.channels.id(channelId);
-  if (!ch) return res.status(404).json({ error: "Channel not found" });
+app.post("/api/admin/channels/toggle-force", checkAdmin, (_req, res) => res.status(410).json({ error: "Channel integration is no longer available." }));
 
-  if (forced) {
-    const isAdmin = await verifyBotIsAdmin(ch.chatId);
-    if (!isAdmin) {
-      return res.status(400).json({ error: "Bot is not admin in this channel — can't make it forced until bot is added as admin." });
-    }
-  }
-
-  ch.forced = !!forced;
-  await settings.save();
-  res.json(settings.channels);
-});
-
-app.post("/api/admin/channels/recheck", checkAdmin, async (req, res) => {
-  const settings = await Settings.getSettings();
-  const results = [];
-  for (const ch of settings.channels) {
-    const isAdmin = await verifyBotIsAdmin(ch.chatId);
-    if (!isAdmin && !ch.adminIssueNotified) {
-      ch.adminIssueNotified = true;
-      for (const adminId of ADMIN_TELEGRAM_IDS) {
-        await sendAlert(adminId, `⚠️ *Admin Access Removed*\n\nBot ab "${ch.name}" channel me admin nahi hai. Force-join verification is channel ke liye fail ho sakti hai.`);
-      }
-    } else if (isAdmin && ch.adminIssueNotified) {
-      ch.adminIssueNotified = false;
-    }
-    results.push({ name: ch.name, chatId: ch.chatId, isAdmin });
-  }
-  await settings.save();
-  res.json(results);
-});
 
 app.post("/api/admin/refer", checkAdmin, async (req, res) => {
   const { referAmount, referMode } = req.body;
@@ -2095,15 +1404,8 @@ app.post("/api/admin/captcha-settings", checkAdmin, async (req, res) => {
   res.json({ captchaTimeSeconds: settings.captchaTimeSeconds });
 });
 
-app.post("/api/admin/captcha-channel", checkAdmin, async (req, res) => {
-  const { chatId, name, url } = req.body;
-  const isAdmin = await verifyBotIsAdmin(chatId);
-  if (!isAdmin) return res.status(400).json({ error: "Bot is not admin in this channel. Pehle bot ko admin banao." });
-  const settings = await Settings.getSettings();
-  settings.captchaForceChannel = { chatId: chatId || "", name: name || chatId || "", url: url || "" };
-  await settings.save();
-  res.json(settings.captchaForceChannel);
-});
+app.post("/api/admin/captcha-channel", checkAdmin, (_req, res) => res.status(410).json({ error: "Channel integration is no longer available." }));
+
 
 app.post("/api/admin/daily-checkin", checkAdmin, async (req, res) => {
   const { enabled, amount } = req.body;
@@ -2122,71 +1424,8 @@ app.post("/api/admin/bot-toggle", checkAdmin, async (req, res) => {
   res.json({ botEnabled: settings.botEnabled });
 });
 
-app.post("/api/admin/payout-channel", checkAdmin, async (req, res) => {
-  const { chatId, name } = req.body;
-  const isAdmin = await verifyBotIsAdmin(chatId);
-  if (!isAdmin) return res.status(400).json({ error: "Bot is not admin in this channel." });
-  const settings = await Settings.getSettings();
-  settings.payoutChannel = { chatId: chatId || "", name: name || chatId || "" };
-  await settings.save();
-  res.json(settings.payoutChannel);
-});
+// Messaging and payout-channel administration removed; use the web admin panel.
 
-app.post("/api/admin/broadcast", checkAdmin, async (req, res) => {
-  const { message, target, channelId } = req.body;
-  if (!message || !message.trim()) return res.status(400).json({ error: "Message required" });
-
-  const settings = await Settings.getSettings();
-
-  // HTML formatting: <b>bold</b>, <i>italic</i>, <code>mono</code>, <u>underline</u>,
-  // <a href="...">link</a>, and premium/custom emoji via <tg-emoji emoji-id="ID">😀</tg-emoji>.
-  // Falls back to plain text if the HTML the admin typed doesn't parse.
-  async function sendFormatted(chatId) {
-    try {
-      return await bot.sendMessage(chatId, message, { parse_mode: "HTML" });
-    } catch (err) {
-      return await bot.sendMessage(chatId, message);
-    }
-  }
-
-  if (target === "channel") {
-    const channel = settings.channels.id(channelId);
-    if (!channel) return res.status(400).json({ error: "Channel not found" });
-    try {
-      await sendFormatted(channel.chatId);
-      return res.json({ success: true, sentTo: "channel", channel: channel.name });
-    } catch (err) {
-      return res.status(500).json({ error: "Failed to send to channel: " + err.message });
-    }
-  }
-
-  if (target === "all_channels") {
-    let sent = 0,
-      failed = 0;
-    for (const ch of settings.channels) {
-      try {
-        await sendFormatted(ch.chatId);
-        sent++;
-      } catch (err) {
-        failed++;
-      }
-    }
-    return res.json({ success: true, sentTo: "all_channels", sent, failed, total: settings.channels.length });
-  }
-
-  const users = await User.find({}, "telegramId");
-  let sent = 0,
-    failed = 0;
-  for (const u of users) {
-    try {
-      await sendFormatted(u.telegramId);
-      sent++;
-    } catch (err) {
-      failed++;
-    }
-  }
-  res.json({ success: true, sentTo: "bot", sent, failed, total: users.length });
-});
 
 app.post("/api/admin/balance/add", checkAdmin, async (req, res) => {
   const { telegramId, amount } = req.body;
@@ -2194,7 +1433,7 @@ app.post("/api/admin/balance/add", checkAdmin, async (req, res) => {
   if (!user) return res.status(404).json({ error: "User not found" });
   user.balance += Number(amount);
   await user.save();
-  await sendAlert(telegramId, `💰 *Balance Added*\n\n+₹${amount} admin ne add kiya.\nNew Balance: ₹${user.balance}`);
+
   res.json({ success: true, balance: user.balance });
 });
 
@@ -2204,7 +1443,7 @@ app.post("/api/admin/balance/deduct", checkAdmin, async (req, res) => {
   if (!user) return res.status(404).json({ error: "User not found" });
   user.balance = Math.max(0, user.balance - Number(amount));
   await user.save();
-  await sendAlert(telegramId, `💸 *Balance Deducted*\n\n-₹${amount} admin ne deduct kiya.\nNew Balance: ₹${user.balance}`);
+
   res.json({ success: true, balance: user.balance });
 });
 
@@ -2284,14 +1523,12 @@ app.get("/api", (req, res) => res.send(`⚡ ${APP_NAME} backend is running.`));
 
 // ---------- LOCAL DEV ----------
 if (require.main === module) {
-  // Render runs a persistent HTTP web service. Telegram updates arrive via webhook.
-  // Polling and webhooks must not be enabled together.
+
+
   app.listen(PORT, "0.0.0.0", () => console.log(`Earn Pe listening on port ${PORT}`));
   connectDB().catch(err => console.error("Initial database connection failed:", err.message));
-  if (process.env.BOT_MODE === "polling") {
-    console.warn("BOT_MODE=polling: disable Telegram webhook before using this local-only mode");
-    bot.startPolling().catch(err => console.error("Telegram polling failed:", err.message));
-  }
+
+
 }
 
 module.exports = app;
